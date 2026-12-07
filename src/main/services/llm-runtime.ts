@@ -108,6 +108,56 @@ function findBinaryIn(dir: string, depth: number): string | undefined {
   return undefined
 }
 
+/**
+ * Bounded recursive search for a named file inside a directory tree (depth
+ * cap 3). Generalized from findBinaryIn — parameterized target name, no
+ * root fast path (the caller handles that).
+ */
+function findFileIn(dir: string, name: string, depth: number): string | undefined {
+  if (depth >= 3) return undefined
+  let entries: string[]
+  try {
+    entries = readdirSync(dir)
+  } catch {
+    return undefined
+  }
+  for (const entry of entries) {
+    const sub = join(dir, entry)
+    let st
+    try {
+      st = statSync(sub)
+    } catch {
+      continue
+    }
+    if (st.isFile() && entry === name) return sub
+    if (st.isDirectory()) {
+      const found = findFileIn(sub, name, depth + 1)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
+/**
+ * Find the `llama-gguf-split` merge tool inside a version dir — the sibling
+ * of llama-cli is NOT assumed (release zips sometimes nest a versioned
+ * folder, and findLlamaCliBinary's bounded walk can land the cli at a depth
+ * the tool does not share). Version dir root first (the fast path — the tool
+ * ships alongside llama-cli at the archive root), then the same bounded
+ * recursive search as findBinaryIn (depth cap 3). Undefined when the runtime
+ * is absent or the tool is not in it.
+ */
+export function findGgufSplitBinary(version?: string): string | undefined {
+  const v = version ?? latestLlmVersion()
+  if (!v) return undefined
+  const dir = llmVersionDir(v)
+  if (!existsSync(dir)) return undefined
+  const name = process.platform === 'win32' ? 'llama-gguf-split.exe' : 'llama-gguf-split'
+  const root = join(dir, name)
+  if (existsSync(root) && statSync(root).isFile()) return root
+  return findFileIn(dir, name, 0)
+}
+
 /** The archive strategy for a URL — zip on Windows, tar.gz elsewhere. */
 function archiveKind(url: string): 'zip' | 'tar.gz' {
   return url.toLowerCase().endsWith('.zip') ? 'zip' : 'tar.gz'

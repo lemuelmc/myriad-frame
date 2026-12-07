@@ -44,7 +44,7 @@ import { DownloadAbortError, downloadFile, headSize } from './download'
 import { createSettingsService } from './settings'
 import { loadRuntimeConfig } from './config'
 import { getInitState } from './init'
-import { findLlamaCliBinary, ensureLlmRuntime } from './llm-runtime'
+import { ensureLlmRuntime, findGgufSplitBinary } from './llm-runtime'
 // Name-hygiene helpers live in a neutral leaf module (NOT in models.ts —
 // models.ts already imports this module, and a back-edge would create a
 // module cycle whose safety depends on import order; see modelname.ts).
@@ -839,11 +839,9 @@ async function runSplitModelDownload(
     //    arrive). The HEAD sizes are ONLY the starting denominator; the running
     //    total below is refined from each part's ACTUAL content-length.
     const sizes: number[] = []
-    let totalSize = 0
     for (const f of split.files) {
       const s = await headSize(f, entry.abortController.signal, undefined, headers)
       sizes.push(s)
-      totalSize += s
     }
     if (entry.abortController.signal.aborted) throw new DownloadAbortError()
 
@@ -879,19 +877,16 @@ async function runSplitModelDownload(
       downloadedTotal += statSync(partTmp).size
     }
 
-    // Decide the merge strategy from the combined output name: a .safetensors
-    // composite must be rebuilt from the shards' headers (byte-concatenating
-    // shards yields an invalid file — each shard carries its own 8-byte
-    // header, so the concatenation is [h1][d1][h2][d2]…, not a valid
-    // safetensors blob); a .gguf composite is rebuilt via the runtime's
-    // `llama-gguf-split --merge` (the GGUF split-file plan's tool).
-    const isSafetensors = split.name.toLowerCase().endsWith('.safetensors')
-
     // 3. Merge all parts into the main temp path via the type-aware strategy.
     //    mergeSplitParts consumes every part (its read streams are closed
-    //    before it resolves) and leaves mainTmp as the final combined file; the
-    //    part temp files stay on disk until step 5 unlinks them.
-    await mergeSplitParts(mainTmp, partTmps, isSafetensors)
+    //    before it resolves), verifies the merged output (exact safetensors
+    //    size assertion / GGUF structural check), and leaves mainTmp as the
+    //    final combined file; the part temp files stay on disk until step 5
+    //    unlinks them. The combined name picks the merge strategy —
+    //    .safetensors is rebuilt from the shards' headers (byte-concatenating
+    //    shards yields an invalid file — each shard carries its own 8-byte
+    //    header), .gguf via the runtime's `llama-gguf-split --merge`.
+    await mergeSplitParts(mainTmp, partTmps, split.name)
     // mergeSplitParts writes the final combined file to mainTmp in place; all
     // part temp files are consumed and left on disk here (step 5 below unlinks
     // them).
@@ -925,32 +920,48 @@ async function runSplitModelDownload(
         // best-effort cleanup — a leftover part is harmless (re-downloaded fresh)
       }
     }
+    // The merged temp file can be many GB; when the failure landed AFTER the
+    // merge (rename EPERM — destination locked by an active generation), the
+    // part temps are gone but mainTmp would otherwise orphan until the next
+    // launch wipe.
+    rmSync(mainTmp, { force: true })
     setEntryStatus(url, 'failed', msg)
     entry.reject(err)
     notifyChange()
   }
 }
 
+/** The ONLY composite extensions the split-file path can merge (closed set). */
+const MERGEABLE_EXTENSIONS = ['.safetensors', '.gguf']
+
+/** GGUF magic bytes — 'GGUF' as a 4-char ASCII string (0x47 0x47 0x55 0x46). */
+const GGUF_MAGIC = Buffer.from('GGUF', 'utf-8')
+
 /**
  * Merge the downloaded split-file parts into a single combined file at
- * `outputPath`, using the strategy dictated by the combined file's type:
+ * `outputPath`, using the strategy dictated by the combined file's extension
+ * (`name` — a closed whitelist, anything else throws):
  *
- *  - `.safetensors` (isSafetensors === true): rebuild the file from the
- *    shards' headers. Each shard is a VALID safetensors file on its own
- *    (8-byte little-endian length + JSON header + raw tensor bytes), so the
- *    shards must NOT be byte-concatenated — that yields [header1][data1]
- *    [header2][data2]…, which is not a valid safetensors blob. Instead, read
- *    each shard's header, re-map every tensor's data_offsets into one shared
- *    contiguous payload (skipping each shard's `__metadata__`), and stream the
- *    raw tensor payloads sequentially into the output. This is the safetensors
- *    sharded-merge algorithm from the split-file download plan.
+ *  - `.safetensors`: rebuild the file from the shards' headers. Each shard is
+ *    a VALID safetensors file on its own (8-byte little-endian length + JSON
+ *    header + raw tensor bytes), so the shards must NOT be byte-concatenated —
+ *    that yields [header1][data1][header2][data2]…, which is not a valid
+ *    safetensors blob. Instead, read each shard's header, re-map every tensor's
+ *    data_offsets into one shared contiguous payload (skipping each shard's
+ *    `__metadata__`), and stream the raw tensor payloads sequentially into the
+ *    output. The merge returns the computed byte counts and the caller asserts
+ *    the exact on-disk size (8 + header + payload) — a stream error or
+ *    disk-full condition fails the download instead of landing a truncated
+ *    file.
  *
- *  - `.gguf` (isSafetensors === false): rebuild via the bundled runtime's
+ *  - `.gguf`: rebuild via the bundled runtime's
  *    `llama-gguf-split --merge <shard> <output>` executable, which lives in
  *    the llama.cpp runtime tree (data/bin/llm/<version>/). That tool reads
  *    each shard's GGUF header + tokens and rewrites a single valid GGUF,
  *    which is required for sharded GGUFs to load — a byte concatenation is
- *    not a valid GGUF.
+ *    not a valid GGUF. The caller verifies the result STRUCTURALLY (non-empty
+ *    + magic bytes), NOT by size: the merge rewrites the header, so the
+ *    merged size is generally NOT the sum of the shard sizes.
  *
  * All parts are consumed; the function never leaves the read streams open
  * (both the safetensors path closes each fd before returning, and the gguf
@@ -960,13 +971,53 @@ async function runSplitModelDownload(
 async function mergeSplitParts(
   outputPath: string,
   partPaths: string[],
-  isSafetensors: boolean
+  name: string
 ): Promise<void> {
-  if (isSafetensors) {
-    await mergeSafetensorsShards(partPaths, outputPath)
+  // Extension guard with an explicit no-dot case: lastIndexOf('.') === -1
+  // would otherwise slice the LAST CHARACTER, not '' (a dotless composite
+  // name must be rejected, not silently matched against a one-letter ext).
+  const dot = name.lastIndexOf('.')
+  const ext = dot === -1 ? '' : name.slice(dot).toLowerCase()
+  if (!MERGEABLE_EXTENSIONS.includes(ext)) {
+    throw new Error(
+      `Split-file composite "${name}" has an unsupported extension (${ext || 'none'}) — only .safetensors and .gguf composites can be merged`
+    )
+  }
+
+  if (ext === '.safetensors') {
+    // EXACT size assertion: the merge computes both numbers from the ACTUAL
+    // shard files on disk (never the HEAD estimates — those can be 0 on
+    // offline/401), so a stream error or disk-full condition fails the
+    // download instead of landing a truncated file.
+    const { headerBytes, payloadBytes } = await mergeSafetensorsShards(partPaths, outputPath)
+    const expected = 8 + headerBytes + payloadBytes
+    const actual = statSync(outputPath).size
+    if (actual !== expected) {
+      throw new Error(`Merged safetensors size mismatch: expected ${expected} bytes, got ${actual}`)
+    }
     return
   }
+
   await mergeGgufShards(partPaths, outputPath)
+  // STRUCTURAL check, NOT an exact size assertion: llama-gguf-split --merge
+  // REWRITES the file (one new header replaces N shard headers; name/length
+  // metadata is updated), so the merged size is generally NOT the sum of the
+  // shard sizes — an exact-size check would reject correct merges. The magic
+  // bytes + non-empty size confirm the tool produced a real GGUF.
+  const st = statSync(outputPath)
+  if (st.size === 0) {
+    throw new Error('Merged GGUF is empty — llama-gguf-split produced no output')
+  }
+  const fd = await fsp.open(outputPath, 'r')
+  try {
+    const magic = Buffer.alloc(4)
+    await fd.read(magic, 0, 4, 0)
+    if (!magic.equals(GGUF_MAGIC)) {
+      throw new Error('Merged GGUF has invalid magic bytes — llama-gguf-split produced a corrupt file')
+    }
+  } finally {
+    await fd.close()
+  }
 }
 
 /**
@@ -974,11 +1025,16 @@ async function mergeSplitParts(
  * re-mapping each shard's tensor data_offsets into one contiguous payload.
  * Streams raw tensor payloads sequentially so peak memory is bounded by the
  * largest single shard, not the merged file.
+ *
+ * Validates every shard header (length sanity cap, duplicate tensor keys) and
+ * returns the merged byte counts ({ headerBytes, payloadBytes }) so the caller
+ * can assert the exact on-disk size (8 + header + payload) — both numbers are
+ * computed from the ACTUAL shard files on disk, never the HEAD estimates.
  */
 async function mergeSafetensorsShards(
   shardPaths: string[],
   outputPath: string
-): Promise<void> {
+): Promise<{ headerBytes: number; payloadBytes: number }> {
   const newHeader: Record<string, unknown> = {}
   const copyJobs: { filePath: string; readStart: number; readEnd: number }[] = []
   let currentOffset = 0
@@ -991,6 +1047,15 @@ async function mergeSafetensorsShards(
       await fd.read(lenBuf, 0, 8, 0)
 
       const headerLen = Number(lenBuf.readBigUInt64LE(0))
+      // Header-size sanity cap: a corrupt/garbage shard can carry a huge
+      // headerLen, which would OOM Buffer.alloc (or throw) on a shard that is
+      // not a safetensors file at all. 256 MB is far beyond any real header.
+      const MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024
+      if (!Number.isFinite(headerLen) || headerLen <= 0 || headerLen > MAX_SAFETENSORS_HEADER_BYTES) {
+        throw new Error(
+          `Invalid safetensors header length (${headerLen}) in shard ${filePath} — the file is corrupt or not a safetensors shard`
+        )
+      }
       const headerBuf = Buffer.alloc(headerLen)
       await fd.read(headerBuf, 0, headerLen, 8)
 
@@ -999,6 +1064,14 @@ async function mergeSafetensorsShards(
 
       for (const [key, meta] of Object.entries(header)) {
         if (key === '__metadata__') continue
+        // Duplicate-key detection: two shards carrying the same tensor would
+        // silently overwrite each other's entry (the new header would no longer
+        // match the payload layout) — reject the split list instead.
+        if (Object.prototype.hasOwnProperty.call(newHeader, key)) {
+          throw new Error(
+            `Duplicate tensor key "${key}" across shards — the split file list is invalid (two shards carrying the same tensor)`
+          )
+        }
         const m = meta as { data_offsets: [number, number]; dtype: string; shape: number[] }
         const [start, end] = m.data_offsets
         const byteLength = end - start
@@ -1049,67 +1122,73 @@ async function mergeSafetensorsShards(
     writeStream.end(() => resolve())
     writeStream.on('error', reject)
   })
+
+  // Return the merged byte counts so the caller can assert the exact on-disk
+  // size (8 + header + payload). Both numbers are computed from the ACTUAL
+  // shard files on disk, so a stream error / disk-full fails verification.
+  return { headerBytes: newHeaderBuf.length, payloadBytes: currentOffset }
 }
 
 /**
  * GGUF sharded-merge: rebuild a single valid GGUF from shards via the bundled
  * `llama-gguf-split --merge <shard> <output>` executable. That tool lives in
- * the llama.cpp runtime tree (data/bin/llm/<version>/, the same dir as
- * llama-cli). The runtime is lazily ensured here (the init pipeline already
- * tried once; a merge triggered from a download uses the same lazy path the
- * prompt-enhancer uses to locate the binary). If the runtime cannot be
- * located, fall back to a raw byte concatenation so the download still
- * completes — the merged file is best-effort in that degraded state.
+ * the llama.cpp runtime tree (data/bin/llm/<version>/), located by the same
+ * bounded walk as llama-cli (a nested release zip can place the two at
+ * different depths — the old sibling-of-cli lookup missed that case). The
+ * runtime is lazily ensured here (the init pipeline already tried once; a
+ * merge triggered from a download uses the same lazy path the prompt-enhancer
+ * uses to locate the binary) — keyed off the TOOL itself, not llama-cli.
+ *
+ * FAILS LOUDLY on a missing tool or a failed merge: a byte-concatenated GGUF
+ * is NOT a valid file, and the download flow would then resolve + clear the
+ * registry entry — a corrupt file with a green 'completed' status, trusted
+ * forever by every short-circuit. A failed entry stays retryable instead.
  */
 async function mergeGgufShards(
   shardPaths: string[],
   outputPath: string
 ): Promise<void> {
-  let binary: string | undefined
-  try {
-    binary = findLlamaCliBinary()
-    if (!binary) {
+  let splitBin = findGgufSplitBinary()
+  if (!splitBin) {
+    try {
       const platformKey = getInitState().platform?.llmRuntimeKey
-      binary = await ensureLlmRuntime(platformKey)
-    }
-  } catch {
-    binary = undefined
-  }
-
-  if (binary && existsSync(binary)) {
-    const splitBin = join(dirname(binary), 'llama-gguf-split' + (process.platform === 'win32' ? '.exe' : ''))
-    if (existsSync(splitBin)) {
-      try {
-        await new Promise<void>((resolve, reject) => {
-          const child = spawn(splitBin, ['--merge', ...shardPaths, outputPath], {
-            windowsHide: true
-          })
-          let stderr = ''
-          child.stderr?.on('data', (chunk: Buffer) => {
-            stderr += chunk.toString('utf-8')
-          })
-          child.on('error', reject)
-          child.on('close', (code) => {
-            if (code === 0) resolve()
-            else reject(new Error(`llama-gguf-split failed (exit ${code}): ${stderr.slice(-500).trim()}`))
-          })
-        })
-        return
-      } catch (err) {
-        console.warn(`[downloads] llama-gguf-split --merge failed, falling back to byte concat: ${errMsg(err)}`)
-      }
-    } else {
-      console.warn('[downloads] llama-gguf-split not found in runtime tree, falling back to byte concat')
+      // ensureLlmRuntime SHORT-CIRCUITS when the llama-CLI binary exists
+      // (llm-runtime.ts) — it does not install anything then. If the
+      // cli is present but the split tool is NOT (the nested-zip depth case),
+      // the await returns the cli path and the re-search still fails; only
+      // the throw below's message explains that. Acceptable: the tool is a
+      // standard llama.cpp build artifact, so cli-present/tool-absent means a
+      // damaged/partial install — loud failure + retry is the right outcome
+      // (no silent re-install of an already-"installed" runtime).
+      await ensureLlmRuntime(platformKey)
+      splitBin = findGgufSplitBinary()
+    } catch {
+      // ensureLlmRuntime threw — fall through to the loud failure below
     }
   }
-
-  // Fallback: raw byte concatenation (best-effort; not a valid GGUF, but the
-  // download still lands a file rather than failing outright).
-  const { createReadStream, createWriteStream } = await import('node:fs')
-  const { pipeline } = await import('node:stream/promises')
-  for (const p of shardPaths) {
-    await pipeline(createReadStream(p), createWriteStream(outputPath, { flags: 'a' }))
+  if (!splitBin) {
+    // Fail loudly: a byte-concatenated GGUF is NOT a valid file, and the
+    // download flow would then resolve + clear the registry entry — a corrupt
+    // file with a green 'completed' status, trusted forever by every
+    // short-circuit. A failed entry stays retryable instead.
+    throw new Error(
+      'llama-gguf-split not found in the LLM runtime tree — cannot merge GGUF shards (retry after the runtime is installed)'
+    )
   }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(splitBin, ['--merge', ...shardPaths, outputPath], {
+      windowsHide: true
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf-8')
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`llama-gguf-split failed (exit ${code}): ${stderr.slice(-500).trim()}`))
+    })
+  })
 }
 
 /**

@@ -16,7 +16,7 @@ import { headSize } from './download'
 // are siblings under src/main/services/. Without it the registry stays empty
 // and every entry would be "unknown" (warn + skip → an empty catalog).
 import { getSourceForEntry } from './sources'
-import type { RepoFile } from './sources/model-source'
+import type { ModelSource, RepoFile } from './sources/model-source'
 import { dataRoot } from './data'
 
 function catalogPath(): string {
@@ -95,6 +95,83 @@ function requiresFrom(d: {
 function quantFromName(name: string): string | undefined {
   const m = name.match(/(Q\d+[_A-Z0-9]*|FP8|FP16|BF16|F16|Q8_0|Q4_0|Q5_0|Q5_1|Q6_K|Q8_K|Q4_K_M|Q4_K_S|Q5_K_M|Q5_K_S|Q6_K|Q8_K|F16|BF16|FP16)/i)
   return m ? m[1] : undefined
+}
+
+/**
+ * The hub-entry fields the split emitter reads. Members are `unknown` on
+ * purpose: the bundled config loads unvalidated, so every read inside the
+ * helper is runtime shape-checked — the `use_as` read IS typeof-checked; the
+ * truthy spread preserves the current stamping semantics for any truthy value
+ * (a malformed non-string stamps nothing or a junk value exactly as today).
+ * Local to hub.ts (no shared/types.ts change).
+ */
+interface SplitHubEntry {
+  provider?: unknown
+  use_as?: unknown
+}
+
+/**
+ * Emit ONE synthetic split-file catalog entry for a hub section that carries
+ * `default_split_files` (the split shape replaces the single `default` — see
+ * plans/split-file-download.md design decision #2). Shared by all 5 emission
+ * sites (encoder / vision / audio_encoder / audio_vae / vae) so the entry
+ * shape, the `split:` URL grammar, and the HEAD-size aggregation can never
+ * drift between copies.
+ *
+ * `idPrefix` is the catalog id prefix (`encoder` / `vision` / …); `useAs` is
+ * stamped only for encoder entries (the entry-level `use_as`); `provider` is
+ * stamped when the hub entry carries one. Sizes: one HEAD per source file for
+ * the display total — headSize never rejects (resolves 0 on failure), so a
+ * failed/offline HEAD degrades the displayed size, never the scan.
+ */
+async function pushSplitEntry(
+  entries: CatalogEntry[],
+  opts: {
+    type: ModelType
+    idPrefix: string
+    diffusionType: string
+    repo: string
+    source: ModelSource
+    hubEntry: SplitHubEntry
+    splitFiles: string[]
+    splitName: string
+    withUseAs?: boolean
+  }
+): Promise<void> {
+  const splitUrl = `split:${opts.repo}/${opts.splitName}`
+  let totalSize = 0
+  for (const f of opts.splitFiles) {
+    const p = opts.source.normalizeFilePath?.(f) ?? f
+    // headSize never rejects (resolves 0 on any failure) — a failed/offline
+    // HEAD degrades the displayed size, never the scan.
+    totalSize += await headSize(opts.source.resolveUrl(opts.repo, p))
+  }
+  const useAs =
+    opts.withUseAs && typeof opts.hubEntry.use_as === 'string' && opts.hubEntry.use_as.trim() !== ''
+      ? opts.hubEntry.use_as.trim()
+      : undefined
+  entries.push({
+    id: `${opts.idPrefix}:${opts.diffusionType}:${opts.splitName}`,
+    type: opts.type,
+    diffusionType: opts.diffusionType,
+    name: opts.splitName,
+    label: opts.splitName,
+    url: splitUrl,
+    size: totalSize,
+    quant: quantFromName(opts.splitName),
+    repo: opts.repo,
+    source: opts.source.name,
+    splitFiles: opts.splitFiles,
+    splitFileName: opts.splitName,
+    // Truthy spread, NOT a typeof check — matches the current call sites
+    // exactly (hub.ts:397 `...(enc.provider ? ... : {})`). A truthy non-string
+    // (malformed override) keeps stamping nothing or a junk value exactly as
+    // today, so modelDestDir's `provider || 'default'` resolution is
+    // unchanged. See design decision #5.
+    ...(opts.hubEntry.provider ? { provider: opts.hubEntry.provider as string } : {}),
+    ...(useAs ? { useAs } : {}),
+    isDefault: true
+  })
 }
 
 /**
@@ -362,12 +439,13 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
     // the legacy `--llm`.
     const entryUseAs =
       typeof enc.use_as === 'string' && enc.use_as.trim() !== '' ? enc.use_as.trim() : undefined
-    // Split-file shape: `default_split_files` replaces the single `default`.
-    // Inserted AFTER `entryUseAs` and BEFORE the `rawPath`/`listFiles` block.
-    // A split entry has no `default`; while the default read below is guarded,
-    // the split branch `continue`s before the tree scan (no scan needed — the
-    // files are explicitly listed), so the bundle/default handling never sees
-    // this entry.
+    // Split-file shape: `default_split_files` replaces the single `default`
+    // (enforced by the config validator for validated configs; the bundled
+    // config loads unvalidated, so the guarded `default` read below and the
+    // split branch's early `continue` are what keep the scan safe). A split
+    // entry has no `default`; the split branch `continue`s before the tree
+    // scan (no scan needed — the files are explicitly listed), so the
+    // bundle/default handling never sees this entry.
     const splitFiles = Array.isArray(enc.default_split_files)
       ? enc.default_split_files.filter((s) => typeof s === 'string' && s !== '')
       : []
@@ -375,30 +453,16 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       const splitName = typeof enc.default_split_file_name === 'string' && enc.default_split_file_name !== ''
         ? enc.default_split_file_name
         : 'model.safetensors'
-      const splitUrl = `split:${repo}/${splitName}`
-      let totalSize = 0
-      for (const f of splitFiles) {
-        const p = source.normalizeFilePath?.(f) ?? f
-        totalSize += await headSize(source.resolveUrl(repo, p)).catch(() => 0)
-      }
-      entries.push({
-        id: `encoder:${diffusionType}:${splitName}`,
+      await pushSplitEntry(entries, {
         type: 'encoder' as ModelType,
+        idPrefix: 'encoder',
         diffusionType,
-        name: splitName,
-        label: splitName,
-        url: splitUrl,
-        size: totalSize,
-        quant: quantFromName(splitName),
         repo,
-        source: source.name,
+        source,
+        hubEntry: enc,
         splitFiles,
-        splitFileName: splitName,
-        ...(enc.provider ? { provider: enc.provider } : {}),
-        // encoder only: use_as flag (entry-level `use_as` stamps the picker-
-        // selected path so gen:start emits `--<use_as> <path>`)
-        ...(entryUseAs ? { useAs: entryUseAs } : {}),
-        isDefault: true
+        splitName,
+        withUseAs: true
       })
       dispatchedEntries++
       continue // skip the repo tree scan
@@ -528,27 +592,15 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       const splitName = typeof vis.default_split_file_name === 'string' && vis.default_split_file_name !== ''
         ? vis.default_split_file_name
         : 'model.safetensors'
-      const splitUrl = `split:${repo}/${splitName}`
-      let totalSize = 0
-      for (const f of splitFiles) {
-        const p = source.normalizeFilePath?.(f) ?? f
-        totalSize += await headSize(source.resolveUrl(repo, p)).catch(() => 0)
-      }
-      entries.push({
-        id: `vision:${diffusionType}:${splitName}`,
+      await pushSplitEntry(entries, {
         type: 'vision' as ModelType,
+        idPrefix: 'vision',
         diffusionType,
-        name: splitName,
-        label: splitName,
-        url: splitUrl,
-        size: totalSize,
-        quant: quantFromName(splitName),
         repo,
-        source: source.name,
+        source,
+        hubEntry: vis,
         splitFiles,
-        splitFileName: splitName,
-        ...(vis.provider ? { provider: vis.provider } : {}),
-        isDefault: true
+        splitName
       })
       dispatchedEntries++
       continue // skip the repo tree scan
@@ -664,27 +716,15 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       const splitName = typeof aud.default_split_file_name === 'string' && aud.default_split_file_name !== ''
         ? aud.default_split_file_name
         : 'model.safetensors'
-      const splitUrl = `split:${repo}/${splitName}`
-      let totalSize = 0
-      for (const f of splitFiles) {
-        const p = source.normalizeFilePath?.(f) ?? f
-        totalSize += await headSize(source.resolveUrl(repo, p)).catch(() => 0)
-      }
-      entries.push({
-        id: `audio_encoder:${diffusionType}:${splitName}`,
+      await pushSplitEntry(entries, {
         type: 'audio_encoder' as ModelType,
+        idPrefix: 'audio_encoder',
         diffusionType,
-        name: splitName,
-        label: splitName,
-        url: splitUrl,
-        size: totalSize,
-        quant: quantFromName(splitName),
         repo,
-        source: source.name,
+        source,
+        hubEntry: aud,
         splitFiles,
-        splitFileName: splitName,
-        ...(aud.provider ? { provider: aud.provider } : {}),
-        isDefault: true
+        splitName
       })
       dispatchedEntries++
       continue // skip the repo tree scan
@@ -736,27 +776,15 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       const splitName = typeof av.default_split_file_name === 'string' && av.default_split_file_name !== ''
         ? av.default_split_file_name
         : 'model.safetensors'
-      const splitUrl = `split:${repo}/${splitName}`
-      let totalSize = 0
-      for (const f of splitFiles) {
-        const p = source.normalizeFilePath?.(f) ?? f
-        totalSize += await headSize(source.resolveUrl(repo, p)).catch(() => 0)
-      }
-      entries.push({
-        id: `audio_vae:${diffusionType}:${splitName}`,
+      await pushSplitEntry(entries, {
         type: 'audio_vae' as ModelType,
+        idPrefix: 'audio_vae',
         diffusionType,
-        name: splitName,
-        label: splitName,
-        url: splitUrl,
-        size: totalSize,
-        quant: quantFromName(splitName),
         repo,
-        source: source.name,
+        source,
+        hubEntry: av,
         splitFiles,
-        splitFileName: splitName,
-        ...(av.provider ? { provider: av.provider } : {}),
-        isDefault: true
+        splitName
       })
       dispatchedEntries++
       continue // skip the repo tree scan
@@ -1457,27 +1485,15 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       const splitName = typeof v.default_split_file_name === 'string' && v.default_split_file_name !== ''
         ? v.default_split_file_name
         : 'model.safetensors'
-      const splitUrl = `split:${repo}/${splitName}`
-      let totalSize = 0
-      for (const f of splitFiles) {
-        const p = source.normalizeFilePath?.(f) ?? f
-        totalSize += await headSize(source.resolveUrl(repo, p)).catch(() => 0)
-      }
-      entries.push({
-        id: `vae:${diffusionType}:${splitName}`,
+      await pushSplitEntry(entries, {
         type: 'vae' as ModelType,
+        idPrefix: 'vae',
         diffusionType,
-        name: splitName,
-        label: splitName,
-        url: splitUrl,
-        size: totalSize,
-        quant: quantFromName(splitName),
         repo,
-        source: source.name,
+        source,
+        hubEntry: v,
         splitFiles,
-        splitFileName: splitName,
-        ...(v.provider ? { provider: v.provider } : {}),
-        isDefault: true
+        splitName
       })
       dispatchedEntries++
       continue // skip the repo tree scan
