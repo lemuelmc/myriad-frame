@@ -31,7 +31,8 @@ const COMPANION_KINDS: CompanionKind[] = [
   'vision',
   'tokenizer',
   'audio_vae',
-  'latent_upscaler'
+  'latent_upscaler',
+  'embedding'
 ]
 
 /**
@@ -57,6 +58,7 @@ function requiresFrom(d: {
     tokenizer?:       { from: string } | { from: string; use_as: string }[]
     audio_vae?:       { from: string } | { from: string; use_as: string }[]
     latent_upscaler?: { from: string } | { from: string; use_as: string }[]
+    embedding?:       { from: string } | { from: string; use_as: string }[]
   }
 }): CatalogEntry['requires'] {
   const r = d.requires
@@ -841,6 +843,44 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       source: source.name,
       // provider selects the per-provider download subdirectory
       ...(lu.provider ? { provider: lu.provider } : {}),
+      isDefault: true
+    })
+    dispatchedEntries++
+  }
+
+  // embedding (optional map; ACE-Step 1.5's Qwen3 text-embedding companion) —
+  // the same default-file-only shape as the tokenizer/audio_vae loops (an
+  // embedding repo is a full weights repo; a scan would flood the catalog).
+  // The catalog `diffusionType` (the family key for the download dir) is the
+  // requires-`from` NAME of the section (e.g. 'qwen3_embedding_0_6b'), so the
+  // companion lands at data/models/embedding/<from>/<provider>/ — the same
+  // key companionTargetsFor()/requiresCompanionTargets() resolve through.
+  for (const [diffusionType, emb] of Object.entries(hub.repo.embedding ?? {})) {
+    onProgress?.(`Scanning ${emb.url}`)
+    eligibleEntries++
+    const source = getSourceForEntry(emb.url, emb.source ?? emb.domain)
+    if (!source) {
+      console.warn(`[hub] embedding entry "${diffusionType}" (${emb.url}): no model source for this URL's host — skipping`)
+      continue
+    }
+    const repo = source.repoFromUrl(emb.url)
+    const defaultPath =
+      typeof emb.default === 'string' ? (source.normalizeFilePath?.(emb.default) ?? emb.default) : ''
+    const defaultName = defaultPath.split('/').pop() ?? defaultPath
+    const defaultUrl = source.resolveUrl(repo, defaultPath)
+    const size = await headSize(defaultUrl)
+    entries.push({
+      id: `embedding:${diffusionType}:${defaultName}`,
+      type: 'embedding' as ModelType,
+      diffusionType,
+      name: defaultName,
+      label: defaultName,
+      url: defaultUrl,
+      size,
+      quant: quantFromName(defaultName),
+      source: source.name,
+      // provider selects the per-provider download subdirectory
+      ...(emb.provider ? { provider: emb.provider } : {}),
       isDefault: true
     })
     dispatchedEntries++
@@ -1872,6 +1912,9 @@ export function companionTargetsFor(kind: CompanionKind, family: string): Compan
       break
     case 'latent_upscaler':
       sectionObj = hubRepo.latent_upscaler?.[family] as Section | undefined
+      break
+    case 'embedding':
+      sectionObj = hubRepo.embedding?.[family] as Section | undefined
       break
   }
   if (legacyUrl !== undefined) {

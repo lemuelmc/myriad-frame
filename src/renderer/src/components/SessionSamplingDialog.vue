@@ -52,7 +52,7 @@ const merged = computed<SamplingDefaults | null>(() => {
 // Row visibility: the descriptor's `show` flag gates the session-override row
 // (defaults still apply even when the row is hidden).
 const show = (key: 'steps' | 'high_steps' | 'cfg' | 'high_cfg' | 'strength' | 'sampler' | 'high_sampler' | 'scheduler' | 'flow_shift' | 'frames' | 'frame_rate' | 'upscale' | 'upscaler_steps' | 'model_args' | 'upscale_factor' | 'vsr_temporal_chunk_size'): boolean =>
-  merged.value?.[key]?.show ?? true
+  merged.value?.[key]?.show ?? false
 
 const draft = reactive<SessionSamplingOverride>({
   steps: null,

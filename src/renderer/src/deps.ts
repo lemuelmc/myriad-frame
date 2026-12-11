@@ -173,6 +173,7 @@ const INFERENCE_TYPE_LABELS: Record<string, string> = {
   video_all_in_one: 'Video (All-in-One)',
   text_image_to_video: 'Text/Image → Video',
   audio_to_video: 'Audio → Video',
+  text_to_music: 'Music',
   video_upscaler: 'Video Upscaler',
   llm: 'LLM',
   glpyh: 'Glyph',

@@ -326,6 +326,28 @@ export function createSessionsService(): SessionsService {
     } else if (patch.controlNet && typeof patch.controlNet === 'object') {
       merged.controlNet = patch.controlNet as SessionControlNet
     }
+    // Music composer fields (plans/audio-cpp-text-to-music.md Phase 7):
+    // - musicLyrics: non-empty trimmed string stores; '' / whitespace CLEARS.
+    // - musicDuration: finite number > 0 stores (floored); -1 (the auto
+    //   sentinel) or '' / null / invalid CLEARS (absent ⇒ auto anyway).
+    // - musicSeed: finite integer in [0, SEED_MAX] stores (floored); null /
+    //   invalid CLEARS (absent ⇒ random every run, the sampling-seed rule).
+    if (typeof patch.musicLyrics === 'string') {
+      const t = patch.musicLyrics.trim()
+      if (t) merged.musicLyrics = t
+      else delete merged.musicLyrics
+    }
+    if (patch.musicDuration !== undefined) {
+      if (typeof patch.musicDuration === 'number' && Number.isFinite(patch.musicDuration) && patch.musicDuration > 0) {
+        merged.musicDuration = Math.floor(patch.musicDuration)
+      } else {
+        delete merged.musicDuration
+      }
+    }
+    if (patch.musicSeed !== undefined) {
+      if (isValidSeed(patch.musicSeed)) merged.musicSeed = Math.floor(patch.musicSeed)
+      else delete merged.musicSeed
+    }
     s.inputs = merged
     write(s)
     return s

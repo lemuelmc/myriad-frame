@@ -15,6 +15,7 @@ import { catalogEntriesForType, createHubService } from './services/hub'
 import { setInitState } from './services/init'
 import { stopActiveEnhance } from './services/llm'
 import { ensureLlmRuntime } from './services/llm-runtime'
+import { ensureAudioRuntime } from './services/audio-runtime'
 import { initLogging } from './services/logging'
 import { registerMediaProtocol } from './services/media'
 import { createModelsService, migrateModelLayout } from './services/models'
@@ -199,6 +200,42 @@ async function runInitPipeline(win: BrowserWindow): Promise<void> {
     } catch (e) {
       // non-fatal: the enhance path retries the download lazily
       status({ stage: 'llm', message: `LLM runtime download failed: ${(e as Error).message}` })
+    }
+  }
+
+  // 2.7 ensure the audio.cpp runtime is installed (the text-to-music feature).
+  // Same outside-tmp lifecycle as ffmpeg/llm: downloaded once per machine into
+  // data/bin/audio/, a cheap existsSync on every launch afterwards. Non-fatal:
+  // the audio:generate path retries the download lazily on first use. Placed
+  // after the llm step and before the catalog step.
+  if (!platform.audioRuntimeKey) {
+    status({ stage: 'audio', message: 'No audio runtime for this platform (music disabled)' })
+  } else {
+    status({ stage: 'audio', message: 'Checking audio runtime…' })
+    try {
+      // Throttled per-chunk progress (the runtime-step pattern — one
+      // init:status IPC per HTTP chunk would flood the renderer).
+      let lastStatusAt = 0
+      let lastPhase: string | undefined
+      await ensureAudioRuntime(platform.audioRuntimeKey, (p) => {
+        const phase = p.phase ?? 'downloading'
+        const now = Date.now()
+        if (phase !== lastPhase || now - lastStatusAt >= 100) {
+          lastPhase = phase
+          lastStatusAt = now
+          status({
+            stage: 'audio',
+            message: `${phase === 'extracting' ? 'Extracting' : 'Downloading'} audio runtime… ${Math.round((p.downloadedBytes / Math.max(p.totalBytes, 1)) * 100)}%`,
+            downloadedBytes: p.downloadedBytes,
+            totalBytes: p.totalBytes,
+            phase: p.phase
+          })
+        }
+      })
+      status({ stage: 'audio', message: 'Audio runtime ready' })
+    } catch (e) {
+      // non-fatal: the music path retries the download lazily
+      status({ stage: 'audio', message: `Audio runtime download failed: ${(e as Error).message}` })
     }
   }
 

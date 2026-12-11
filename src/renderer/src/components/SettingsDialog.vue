@@ -402,6 +402,7 @@ function dependencyEntries(dt: string): CatalogEntry[] {
   const tokFamily = requiredCompanionsFor(dt, 'tokenizer')[0].from
   const avFamily = requiredCompanionsFor(dt, 'audio_vae')[0].from
   const luFamily = requiredCompanionsFor(dt, 'latent_upscaler')[0].from
+  const embFamily = requiredCompanionsFor(dt, 'embedding')[0].from
   const v = defaultDepEntry('vae', vaeFamily)
   // Encoder slot: a bundle diffusion type (`defaults[]`, SD3.5-style)
   // downloads the whole bundle. Prefer the config-resolved bundle — a
@@ -434,7 +435,11 @@ function dependencyEntries(dt: string): CatalogEntry[] {
   // in the Models section includes the audio VAE and the latent upscaler too.
   const av = defaultDepEntry('audio_vae', avFamily)
   const lu = defaultDepEntry('latent_upscaler', luFamily)
-  return [v, ...enc, vis, tok, aud, av, lu].filter((x): x is CatalogEntry => Boolean(x))
+  // ACE-Step 1.5 companions — the Qwen3 text-embedding file, resolved from the
+  // companion family (the hub entry's `requires.embedding.from`) so the
+  // per-family dependency bundle surfaced in the Models section includes it.
+  const emb = defaultDepEntry('embedding', embFamily)
+  return [v, ...enc, vis, tok, aud, av, lu, emb].filter((x): x is CatalogEntry => Boolean(x))
 }
 const depDownloads = computed(() => {
   const out: { key: string; label: string; state: ModelDownloadState }[] = []

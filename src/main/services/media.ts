@@ -46,6 +46,16 @@ export function isStreamableVideo(p: string): boolean {
   return /\.(mp4|webm|mov)$/i.test(p)
 }
 
+/**
+ * Audio extensions served via the streaming protocol (plans/audio-cpp-text-to-music.md
+ * Phase 7): generated `.wav` music goes through `media://` like video — a
+ * multi-MB WAV base64 data URL would bloat the IPC round-trip, and the media
+ * stack's seek behavior from a data URL is exactly what this protocol solved.
+ */
+export function isStreamableAudio(p: string): boolean {
+  return /\.wav$/i.test(p)
+}
+
 /** Build the opaque media:// URL for a local file (path rides the query string). */
 export function mediaUrlFor(p: string): string {
   return `media://local/?path=${encodeURIComponent(p)}`
@@ -62,6 +72,8 @@ function mimeFor(p: string): string {
       return 'video/quicktime'
     case 'avi':
       return 'video/x-msvideo'
+    case 'wav':
+      return 'audio/wav'
     case 'jpg':
     case 'jpeg':
       return 'image/jpeg'

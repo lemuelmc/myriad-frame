@@ -8,6 +8,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AllConfigs,
+  AudioGenerationRequest,
+  AudioStatusInfo,
   ChatMessage,
   ConfigUpdateStatus,
   DownloadEntry,
@@ -260,6 +262,28 @@ const api = {
   onLlmProgress: (cb: (p: DownloadProgress) => void): void => {
     ipcRenderer.on('llm:progress', (_e, p: DownloadProgress) => cb(p))
   },
+
+  // audio (text-to-music — the llm pattern, plans/audio-cpp-text-to-music.md)
+  /** Runtime status for the music feature gating (audio.cpp, data/bin/audio/). */
+  audioStatus: (): Promise<AudioStatusInfo> => ipcRenderer.invoke('audio:status'),
+  /** Manual (re)install of the audio.cpp runtime; resolves the binary path. */
+  audioInstallRuntime: (): Promise<string> => ipcRenderer.invoke('audio:installRuntime'),
+  /** Pushed during a manual runtime install (the llm:progress pattern). */
+  onAudioProgress: (cb: (p: DownloadProgress) => void): void => {
+    ipcRenderer.on('audio:progress', (_e, p: DownloadProgress) => cb(p))
+  },
+  /**
+   * Start a text-to-music generation through the audio.cpp runtime. Dedicated
+   * handler (NOT gen:start) — resolves the assistant message id once the child
+   * has been spawned; progress/done/error arrive on `gen:progress` (the
+   * gen:start event pattern), the result .wav rides the done event's image.
+   */
+  audioGenerate: (req: AudioGenerationRequest): Promise<string> =>
+    ipcRenderer.invoke('audio:generate', req),
+  /** Kill the in-flight audio generation for the session (Send→Stop pattern). */
+  audioStop: (sessionId: string): Promise<void> => ipcRenderer.invoke('audio:stop', sessionId),
+  /** Whether an audio generation is currently running for the session. */
+  audioIsRunning: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('audio:isRunning', sessionId),
 
   // events (main -> renderer)
   onInitStatus: (cb: (s: InitStatus) => void): void => {

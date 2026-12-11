@@ -48,6 +48,7 @@ export function ensureModelDirs(): void {
     'audio_encoder',
     'audio_vae',
     'latent_upscaler',
+    'embedding',
     'llm',
     'pixel_upscaler',
     'adetailer',
@@ -157,9 +158,10 @@ async function downloadSingleViaSource(
         `Cannot resolve the model source for split-file entry ${url} — the catalog meta carries no usable source hint`
       )
     }
+    const splitRepo: string = meta.repo
     const splitName = meta.splitFileName ?? 'model.safetensors'
     const files = meta.splitFiles.map((f) =>
-      source.resolveUrl(meta.repo, source.normalizeFilePath?.(f) ?? f)
+      source.resolveUrl(splitRepo, source.normalizeFilePath?.(f) ?? f)
     )
     // Auth headers for the repo (private repos).
     const headers = source.getAuthHeaders

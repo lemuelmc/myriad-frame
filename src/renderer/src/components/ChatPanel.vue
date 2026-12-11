@@ -7,6 +7,7 @@ License: Apache License 2.0 — permissive; allows use, modification, and distri
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
+  AudioGenerationRequest,
   CatalogEntry,
   ChatMessage,
   GenerationRecord,
@@ -150,6 +151,15 @@ let restoreUnresolved = false
 // when session B is picked 100 ms later inside the debounce window.
 const pendingInputs = new Map<string, SessionInputs>()
 let persistTimer: ReturnType<typeof setTimeout> | null = null
+// Music composer fields (plans/audio-cpp-text-to-music.md Phase 7d) — lyrics /
+// duration / seed ride the dedicated audio:generate flow, persisted per session
+// through the sessions.setInputs whitelist (musicLyrics / musicDuration /
+// musicSeed). `null` duration/seed = auto / random (the -1 and random-sentinel
+// semantics of the audio.cpp CLI).
+const musicLyrics = ref('')
+const musicDuration = ref<number | null>(null)
+const musicSeed = ref<number | null>(null)
+const musicSeedRandom = ref(true)
 
 /** Resolution identity — width+height, matching how restores match entries. */
 function sameResolution(
@@ -172,6 +182,20 @@ function persistInputs(sessionId: string | null, patch: SessionInputs): void {
   if (!sessionId) return
   const merged: SessionInputs = { ...(pendingInputs.get(sessionId) ?? {}) }
   if (patch.model !== undefined) merged.model = patch.model
+  // Music composer fields (Phase 7d) — merged like every other sticky input so
+  // the debounced flush persists them alongside the model pick.
+  if (patch.musicLyrics !== undefined) {
+    if (patch.musicLyrics.trim()) merged.musicLyrics = patch.musicLyrics
+    else delete merged.musicLyrics
+  }
+  if (patch.musicDuration !== undefined) {
+    if (typeof patch.musicDuration === 'number' && patch.musicDuration > 0) merged.musicDuration = patch.musicDuration
+    else delete merged.musicDuration
+  }
+  if (patch.musicSeed !== undefined) {
+    if (typeof patch.musicSeed === 'number' && isValidSeed(patch.musicSeed)) merged.musicSeed = patch.musicSeed
+    else delete merged.musicSeed
+  }
   // family: the NEW key for the model's diffusion family — new saves carry
   // `family` INSTEAD of `diffusionType` (the legacy key is dropped here so a
   // re-pick migrates the pending patch to the new shape).
@@ -239,6 +263,23 @@ function flushPendingInputs(): void {
 }
 
 const diffusionType = computed(() => modelEntry.value?.diffusionType ?? '')
+// Music composer mode (plans/audio-cpp-text-to-music.md Phase 7d): the selected
+// model's family declares `type: 'text_to_music'` in hub.json model_families,
+// so the composer swaps the resolution/reference/init-image controls for the
+// music fields (prompt / lyrics / duration / seed) and sends through the
+// dedicated window.api.audioGenerate flow instead of gen:start.
+const isMusicMode = computed(() => {
+  const dt = modelEntry.value?.diffusionType
+  if (!dt) return false
+  const families = appStore.configs?.hub.model_families ?? []
+  return families.find((f) => f.name === dt)?.type === 'text_to_music'
+})
+// A generated music artifact (.wav) — routed to the <audio controls> branch of
+// ImageFromPath, and excluded from image-only actions (lightbox / save / use as
+// reference / use as input / upscale).
+function isAudioFile(path: string | undefined): boolean {
+  return !!path && path.toLowerCase().endsWith('.wav')
+}
 const resolutions = computed<ResolutionEntry[]>(() =>
   appStore.resolutionsFor(diffusionType.value)
 )
@@ -1420,6 +1461,18 @@ watch(
     pendingRestoreResolution.value = null
 
     const inputs = session.inputs
+    // Music composer fields (Phase 7d) — re-apply on EVERY branch (the fields
+    // are per-session state like the prompt, independent of model resolution):
+    // lyrics string, duration number|null (auto), seed fixed|random.
+    musicLyrics.value = inputs?.musicLyrics ?? ''
+    musicDuration.value = typeof inputs?.musicDuration === 'number' && inputs.musicDuration > 0 ? inputs.musicDuration : null
+    if (isValidSeed(inputs?.musicSeed)) {
+      musicSeed.value = inputs!.musicSeed!
+      musicSeedRandom.value = false
+    } else {
+      musicSeed.value = null
+      musicSeedRandom.value = true
+    }
     if (!inputs || !inputs.model) {
       // Absent inputs: blank composer — sessions without saved inputs start
       // blank (no inheritance, no backfill). Clearing the model cascades the
@@ -1986,6 +2039,100 @@ async function generate(): Promise<void> {
   }
 }
 
+// Music generation (plans/audio-cpp-text-to-music.md Phase 7d): the dedicated
+// send path for `text_to_music` families. Mirrors generate()'s session
+// creation, busy seeding, optimistic placeholder and error re-mirror — but
+// sends through window.api.audioGenerate (the audio:generate handler resolves
+// the GGUF, lazily installs the runtime, persists the music inputs, and spawns
+// audiocpp_cli). Main persists both messages and the session inputs, so no
+// companion download loop runs here (D1: the GGUF is self-contained).
+async function generateMusic(): Promise<void> {
+  if (!modelEntry.value) {
+    toast('Select a model first', 'error')
+    return
+  }
+  const text = prompt.value.trim()
+  if (!text) {
+    toast('Enter a prompt', 'error')
+    return
+  }
+  if (starting) return
+  starting = true
+  try {
+    // No session (e.g. the last one was deleted) — create one and continue.
+    if (!sessionsStore.activeId) {
+      try {
+        await sessionsStore.create()
+      } catch (err) {
+        toast(`No active session (${(err as Error).message})`, 'error')
+        return
+      }
+    }
+    // Flip into the busy state synchronously (before any awaited IPC) so the
+    // button immediately shows Stop and the panel has feedback.
+    pendingPrompt.value = text
+    busy.value = true
+    progress.value = null
+    prompt.value = ''
+    // Ensure the diffusion GGUF is on disk (and complete) before spawning.
+    try {
+      await ensureDownloaded(modelEntry.value)
+    } catch (err) {
+      prompt.value = text
+      pendingPrompt.value = null
+      busy.value = false
+      toast((err as Error).message, 'error')
+      return
+    }
+    const req: AudioGenerationRequest = {
+      sessionId: sessionsStore.activeId!,
+      prompt: text,
+      ...(musicLyrics.value.trim() ? { lyrics: musicLyrics.value.trim() } : {}),
+      // null / non-positive ⇒ auto (main maps it to the -1 sentinel).
+      ...(musicDuration.value && musicDuration.value > 0 ? { durationSeconds: musicDuration.value } : {}),
+      // random mode ⇒ omit (main emits a fresh seed); fixed mode pins it.
+      ...(musicSeedRandom.value ? {} : typeof musicSeed.value === 'number' ? { seed: musicSeed.value } : {}),
+      model: modelEntry.value.name,
+      diffusionType: modelEntry.value.diffusionType,
+      modelProvider: modelEntry.value.provider,
+      ...(hubEntryNameFor(modelEntry.value) ? { diffusionName: hubEntryNameFor(modelEntry.value) } : {})
+    }
+    try {
+      // Flat API surface (the preload exposes audioGenerate/audioStop — there
+      // is no nested `window.api.audio` object).
+      await window.api.audioGenerate(req)
+      // Seed the per-session busy state so the window between the IPC return
+      // and the first 'running' event is covered even if the user switches
+      // sessions in between (plans/session-switch-busy-state.md).
+      genStore.markRunning(req.sessionId)
+      // Main has persisted the messages by now — load them first so the
+      // optimistic placeholder is replaced by the real one.
+      await sessionsStore.refreshActive()
+      pendingPrompt.value = null
+    } catch (err) {
+      prompt.value = text
+      pendingPrompt.value = null
+      // Re-mirror from the store instead of blindly clearing: a rejected send
+      // (main's double-spawn guard) must not clear a busy state that is
+      // genuinely still running for this session.
+      const e = genStore.of(req.sessionId)
+      busy.value = !!e
+      progress.value = e?.step != null ? { step: e.step, total: e.totalSteps ?? 0 } : null
+      void sessionsStore.refreshActive()
+      toast((err as Error)?.message ?? 'Audio generation failed', 'error')
+    }
+  } finally {
+    starting = false
+  }
+}
+
+// Send dispatcher: music families take the dedicated audio flow; everything
+// else the existing gen:start path.
+function sendOrGenerate(): void {
+  if (isMusicMode.value) void generateMusic()
+  else void generate()
+}
+
 async function preview(): Promise<void> {
   if (!prompt.value.trim()) return
   if (!sessionsStore.activeId) { toast('No active session', 'error'); return }
@@ -2039,6 +2186,12 @@ async function preview(): Promise<void> {
 }
 
 function stop(): void {
+  // Music families run through the dedicated audio flow — the Stop button
+  // must reach audio:stop, not gen:stop (which only knows the sd-cli map).
+  if (isMusicMode.value) {
+    if (sessionsStore.activeId) void window.api.audioStop(sessionsStore.activeId)
+    return
+  }
   if (sessionsStore.activeId) void window.api.genStop(sessionsStore.activeId)
 }
 
@@ -2184,7 +2337,7 @@ function onGenProgress(p: {
     progress.value = null
     converting.value = false
     progressMessage.value = null
-    toast('Image generated', 'ok')
+    toast(isMusicMode.value ? 'Music generated' : 'Image generated', 'ok')
   }
   if (p.status === 'stopped') {
     busy.value = false
@@ -2506,8 +2659,13 @@ function fmtBytes(n: number): string {
               <span class="dots"><span></span><span></span><span></span></span>
             </div>
             <div v-else-if="m.image" class="image-wrap">
-              <ImageFromPath :path="m.image.path" alt="generated image" :max="480" clickable :duration-ms="m.image.durationMs" />
-              <div class="image-actions">
+              <!-- Music artifacts (.wav) render through the <audio controls>
+                   branch of ImageFromPath — no lightbox (clickable off), no
+                   image-only hover actions (save / upscale / use as input /
+                   use as reference): a track is neither an image channel input
+                   nor an upscalable picture. -->
+              <ImageFromPath :path="m.image.path" alt="generated image" :max="480" :clickable="!isAudioFile(m.image.path)" :duration-ms="m.image.durationMs" />
+              <div v-if="!isAudioFile(m.image.path)" class="image-actions">
                 <button
                   class="icon save-image"
                   title="Save image as…"
@@ -2533,7 +2691,7 @@ function fmtBytes(n: number): string {
                   </svg>
                 </button>
                 <button
-                  v-if="inputsEnabled && !isVideoFile(m.image.path)"
+                  v-if="inputsEnabled && !isVideoFile(m.image.path) && !isAudioFile(m.image.path)"
                   class="icon add-input"
                   title="Use as image input"
                   @click="useGeneratedImageAs(m.image.path, 'input')"
@@ -2545,7 +2703,7 @@ function fmtBytes(n: number): string {
                   </svg>
                 </button>
                 <button
-                  v-if="refsEnabled && !isVideoFile(m.image.path)"
+                  v-if="refsEnabled && !isVideoFile(m.image.path) && !isAudioFile(m.image.path)"
                   class="icon add-reference"
                   title="Use as image reference"
                   @click="useGeneratedImageAs(m.image.path, 'reference')"
@@ -2674,21 +2832,90 @@ function fmtBytes(n: number): string {
           />
         </div>
 
+        <!-- Music composer fields (plans/audio-cpp-text-to-music.md Phase 7d):
+             lyrics / duration / seed ride above the prompt when the selected
+             family is a `text_to_music` type. Persisted per session through
+             the sessions.setInputs whitelist (musicLyrics/musicDuration/
+             musicSeed). -->
+        <div v-if="isMusicMode" class="music-fields">
+          <textarea
+            v-model="musicLyrics"
+            class="music-lyrics"
+            rows="3"
+            placeholder="Lyrics (optional — leave empty for an instrumental)"
+            :disabled="busy"
+            @input="persistInputs(sessionsStore.activeId, { musicLyrics: musicLyrics })"
+          ></textarea>
+          <div class="music-opts">
+            <label class="music-opt" title="Track duration in seconds — empty = model auto">
+              <span class="music-opt-label">Duration (s)</span>
+              <input
+                v-model.number="musicDuration"
+                type="number"
+                min="1"
+                max="600"
+                step="1"
+                placeholder="auto"
+                :disabled="busy"
+                @change="persistInputs(sessionsStore.activeId, { musicDuration: musicDuration && musicDuration > 0 ? musicDuration : null })"
+              />
+            </label>
+            <label class="music-opt" title="Seed — random picks a fresh one every run; fixed pins it">
+              <span class="music-opt-label">Seed</span>
+              <select
+                v-model="musicSeedRandom"
+                :disabled="busy"
+                @change="persistInputs(sessionsStore.activeId, { musicSeed: musicSeedRandom ? null : musicSeed })"
+              >
+                <option :value="true">random</option>
+                <option :value="false">fixed</option>
+              </select>
+              <input
+                v-if="!musicSeedRandom"
+                v-model.number="musicSeed"
+                type="number"
+                min="0"
+                step="1"
+                placeholder="0"
+                :disabled="busy"
+                @change="persistInputs(sessionsStore.activeId, { musicSeed: musicSeed })"
+              />
+              <button
+                v-if="!musicSeedRandom"
+                class="icon"
+                title="Reroll seed"
+                aria-label="Reroll seed"
+                :disabled="busy"
+                @click="musicSeed = Math.floor(Math.random() * 0x80000000); persistInputs(sessionsStore.activeId, { musicSeed: musicSeed })"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1" fill="currentColor" />
+                  <circle cx="15.5" cy="8.5" r="1" fill="currentColor" />
+                  <circle cx="12" cy="12" r="1" fill="currentColor" />
+                  <circle cx="8.5" cy="15.5" r="1" fill="currentColor" />
+                  <circle cx="15.5" cy="15.5" r="1" fill="currentColor" />
+                </svg>
+              </button>
+            </label>
+          </div>
+        </div>
+
         <div class="composer-main">
           <textarea
             ref="textareaEl"
             v-model="prompt"
             rows="1"
-            placeholder="Describe the image you want to create…"
+            :placeholder="isMusicMode ? 'Describe the music you want to create…' : 'Describe the image you want to create…'"
             :disabled="busy || enhancing"
             :class="{ 'drag-over': dragActive }"
             @input="autoGrow()"
-            @keydown.enter.exact.prevent="generate()"
+            @keydown.enter.exact.prevent="sendOrGenerate()"
             @dragover="onDragOver($event)"
             @dragleave="onDragLeave($event)"
             @drop="onDrop($event)"
           ></textarea>
-          <button class="gen-btn" :class="{ stop: busy }" :disabled="!busy && !canGeneratePrompt" @click="busy ? stop() : generate()">
+          <button class="gen-btn" :class="{ stop: busy }" :disabled="!busy && !canGeneratePrompt" @click="busy ? stop() : sendOrGenerate()">
             <svg v-if="!busy" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
               <path d="M8 5v14l11-7z" />
             </svg>
@@ -2697,7 +2924,7 @@ function fmtBytes(n: number): string {
             </svg>
             {{ busy ? 'Stop' : 'Generate' }}
           </button>
-          <button v-if="appStore.configs?.application.debug?.preview" class="gen-btn preview-btn" :disabled="!prompt.trim() || busy" @click="preview()" title="Show full sd-cli command line without running">
+          <button v-if="appStore.configs?.application.debug?.preview && !isMusicMode" class="gen-btn preview-btn" :disabled="!prompt.trim() || busy" @click="preview()" title="Show full sd-cli command line without running">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
               <circle cx="12" cy="12" r="3" />
@@ -2844,7 +3071,10 @@ function fmtBytes(n: number): string {
               <path d="M4.9 4.9l14.2 14.2" />
             </svg>
           </button>
+          <!-- Sampling override — image/video generations only; the music flow
+               has its own seed/duration fields and no sampling.json surface. -->
           <button
+            v-if="!isMusicMode"
             class="icon"
             :class="{ active: sessionsStore.active?.inputs?.sampling }"
             title="Sampling override"
@@ -3052,7 +3282,10 @@ function fmtBytes(n: number): string {
               <path d="m6 9 6 6 6-6" />
             </svg>
           </button>
+          <!-- Resolution — image/video generations only; music output length is
+               driven by the duration field, not a resolution. -->
           <button
+            v-if="!isMusicMode"
             class="model-chip"
             title="Resolution"
             aria-haspopup="dialog"
@@ -3065,7 +3298,7 @@ function fmtBytes(n: number): string {
               <path d="m6 9 6 6 6-6" />
             </svg>
           </button>
-          <div v-if="sessionSampling" class="sampling-info ml-auto">
+          <div v-if="sessionSampling && !isMusicMode" class="sampling-info ml-auto">
             <button class="icon sampling-info-btn" title="Sampling settings" aria-label="Sampling settings">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                 <circle cx="12" cy="12" r="9" />
@@ -3357,7 +3590,11 @@ function fmtBytes(n: number): string {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 0;
+  /* min-width floor so the column can never collapse to zero width — a
+     content-sized column holding a zero-intrinsic-width child (e.g. an
+     <audio> player whose width: 100% resolved against an empty parent) would
+     otherwise render an invisible, unplayable message bubble. */
+  min-width: 60px;
 }
 .msg.user .bubble-col {
   align-items: flex-end;
@@ -3485,6 +3722,64 @@ function fmtBytes(n: number): string {
 }
 .composer:focus-within {
   border-color: var(--accent);
+}
+/* Music composer fields (plans/audio-cpp-text-to-music.md Phase 7d) — the
+   lyrics box + duration/seed options row shown above the prompt when the
+   selected family is a `text_to_music` type. */
+.music-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 4px 2px;
+}
+.music-lyrics {
+  resize: vertical;
+  min-height: 60px;
+  max-height: 200px;
+  background: var(--bg-input, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.4;
+}
+.music-lyrics:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.music-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.music-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.music-opt-label {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.music-opt input[type='number'] {
+  width: 72px;
+  background: var(--bg-input, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.music-opt select {
+  background: var(--bg-input, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
 }
 .composer-main {
   display: flex;

@@ -13,6 +13,7 @@ import { open as fsOpen } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type {
   AllConfigs,
+  AudioGenerationRequest,
   ChatMessage,
   CompanionKind,
   CompanionRef,
@@ -26,6 +27,7 @@ import type {
   HubCatalog,
   HubCheckResult,
   HubConfig,
+  AudioStatusInfo,
   LlmEnhanceResult,
   LlmStatusInfo,
   LogLevel,
@@ -80,7 +82,14 @@ import { createSettingsService } from './services/settings'
 import { convertToMp4, ensureFfmpeg, extractFrames } from './services/ffmpeg'
 import { defaultModelInstalled, enhancePrompt, stopActiveEnhance } from './services/llm'
 import { ensureLlmRuntime, llmStatus } from './services/llm-runtime'
-import { isStreamableVideo, mediaUrlFor } from './services/media'
+import { audioStatus, ensureAudioRuntime, findAudioCliBinary } from './services/audio-runtime'
+import {
+  audioBackendFor,
+  createAudioCppService,
+  newMusicOutputPath,
+  type RunningAudioGen
+} from './services/audiocpp'
+import { isStreamableAudio, isStreamableVideo, mediaUrlFor } from './services/media'
 import { buildArgs, createSdCliService, newOutputPath } from './services/sdcli'
 import { normalizeTileSize, runUpscale, upscaleOutputPath } from './services/upscaler'
 import { sourceNames } from './services/sources'
@@ -112,6 +121,9 @@ const settings = createSettingsService()
 const sessions = createSessionsService()
 const runtime = createRuntimeService()
 const sdcli = createSdCliService()
+/** in-flight audio generations: sessionId -> child handle + assistant message (D2, plans/audio-cpp-text-to-music.md) */
+const activeAudioGens = new Map<string, { gen: RunningAudioGen; sessionId: string; messageId: string }>()
+const audiocpp = createAudioCppService()
 
 /**
  * Whether intermediate-artifact cleanup is enabled. Gated on `application.json`
@@ -382,7 +394,8 @@ const COMPANION_KINDS: CompanionKind[] = [
   'vision',
   'tokenizer',
   'audio_vae',
-  'latent_upscaler'
+  'latent_upscaler',
+  'embedding'
 ]
 
 const COMPANION_LABELS: Record<CompanionKind, string> = {
@@ -392,7 +405,8 @@ const COMPANION_LABELS: Record<CompanionKind, string> = {
   vision: 'Vision model',
   tokenizer: 'Tokenizer',
   audio_vae: 'Audio VAE',
-  latent_upscaler: 'Latent upscaler'
+  latent_upscaler: 'Latent upscaler',
+  embedding: 'Embedding model'
 }
 
 /**
@@ -660,9 +674,11 @@ export function registerIpc(): void {
     // instead of a data URL: Chromium's media stack cannot stream or seek from
     // a data URL (the player chrome renders but the controls stay dead), while
     // the privileged media:// protocol serves the bytes off disk with Range
-    // support. Images and Motion-JPEG .avi keep the data-URL path — the .avi
-    // poster extraction needs the raw bytes in the renderer.
-    if (isStreamableVideo(p)) return mediaUrlFor(p)
+    // support. Audio (generated .wav music) follows the same rule — a
+    // multi-MB WAV base64 blob would bloat the IPC round-trip. Images and
+    // Motion-JPEG .avi keep the data-URL path — the .avi poster extraction
+    // needs the raw bytes in the renderer.
+    if (isStreamableVideo(p) || isStreamableAudio(p)) return mediaUrlFor(p)
     const buf = readFileSync(p)
     const mime =
       ext === 'jpg' || ext === 'jpeg'
@@ -2692,6 +2708,185 @@ export function registerIpc(): void {
     })
   })
 
+  // ---------- audio (text-to-music) ----------
+  // Runtime status/install — the llm:status / llm:installRuntime pattern
+  // (audio-runtime.ts, plans/audio-cpp-text-to-music.md Phase 4b).
+  ipcMain.handle('audio:status', (): AudioStatusInfo => {
+    const platformKey = getInitState().platform?.audioRuntimeKey
+    const st = audioStatus(platformKey)
+    return {
+      version: st.version,
+      installed: st.installed,
+      platformKey: st.platformKey
+    }
+  })
+
+  // Manual (re)install of the audio.cpp runtime — awaits ensureAudioRuntime
+  // and streams audio:progress to all windows (the llm:installRuntime pattern).
+  ipcMain.handle('audio:installRuntime', async (): Promise<string> => {
+    const platformKey = getInitState().platform?.audioRuntimeKey
+    return ensureAudioRuntime(platformKey, (p) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('audio:progress', p)
+      }
+    })
+  })
+
+  // Text-to-music generation (audio.cpp, plans/audio-cpp-text-to-music.md D2):
+  // a PARALLEL pipeline to gen:start — never routed through it. The spawn
+  // emits only the self-contained-GGUF flags (D1): no companion flags, no
+  // sampling/resolution descriptors, no channel gating. Progress reuses the
+  // `gen:progress` event shape (the renderer's busy/toast plumbing works
+  // unchanged); busy state is tracked in the separate activeAudioGens map so
+  // an image gen and a music gen never collide on the same session guard.
+  ipcMain.handle('audio:generate', async (_e, req: AudioGenerationRequest): Promise<string> => {
+    // Returns the assistant message id (the gen:start pattern) — the renderer
+    // awaits the spawn kick, then mirrors busy state + toasts off gen:progress.
+    // One audio generation per session at a time (the activeGens rule).
+    if (activeAudioGens.has(req.sessionId)) {
+      throw new Error('A generation is already running in this session')
+    }
+    if (activeGens.has(req.sessionId)) {
+      throw new Error('A generation is already running in this session')
+    }
+    const session = sessions.get(req.sessionId)
+    // Persist the music composer fields (model identity + lyrics/duration/seed)
+    // so the session remembers them — the whitelist in sessions.setInputs
+    // validates. The model/family/diffusionName keys are required for the
+    // session-input restore watcher to re-resolve the saved model; the family
+    // is also what the launch companion self-heal
+    // (ensureSessionCompanionDownloads) keys on.
+    const musicInputs: Partial<SessionInputs> = {
+      model: req.model,
+      family: 'ace_step1_5',
+      ...(req.modelProvider ? { modelProvider: req.modelProvider } : {}),
+      ...(req.diffusionName ? { diffusionName: req.diffusionName } : {})
+    }
+    if (typeof req.lyrics === 'string' && req.lyrics.trim()) musicInputs.musicLyrics = req.lyrics
+    if (typeof req.durationSeconds === 'number' && Number.isFinite(req.durationSeconds)) {
+      musicInputs.musicDuration = req.durationSeconds
+    }
+    if (typeof req.seed === 'number' && isValidSeed(req.seed)) musicInputs.musicSeed = req.seed
+    try {
+      sessions.setInputs(req.sessionId, musicInputs)
+    } catch (err) {
+      log.warn(`[audio] persisting music inputs for session ${req.sessionId} failed: ${(err as Error)?.message ?? err}`)
+    }
+    // The family constant for the pathFor resolution below.
+    const FAMILY = 'ace_step1_5'
+    // Resolve the self-contained GGUF through the family-scoped pathFor chain
+    // with the expectUrl collision-hardening gate (family pinned for v1 — the
+    // only music family; see plan Phase 6).
+    const modelPath = models.pathFor(
+      'diffusion',
+      req.model,
+      req.modelProvider,
+      FAMILY,
+      expectUrlFor('diffusion', FAMILY, req.modelProvider, req.model)
+    )
+    if (!existsSync(modelPath)) {
+      throw new Error(`Model not found: ${req.model}. Download it in Settings → Models.`)
+    }
+    // Lazy runtime retry (the llm.ts pattern): a missing binary triggers one
+    // ensureAudioRuntime install, then re-resolve.
+    let binary = findAudioCliBinary()
+    if (!binary) {
+      const platformKey = getInitState().platform?.audioRuntimeKey
+      binary = await ensureAudioRuntime(platformKey, (p) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send('audio:progress', p)
+        }
+      })
+      if (!binary) {
+        throw new Error('Audio runtime is not installed and could not be downloaded automatically.')
+      }
+    }
+    const outputPath = newMusicOutputPath(req.sessionId)
+    const startedAt = Date.now()
+
+    const messageId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+    const userMsg: ChatMessage = {
+      id: messageId,
+      role: 'user',
+      text: req.prompt,
+      createdAt: Date.now(),
+      // A slim generation record for history — the image GenerationRecord's
+      // required fields (resolution/referencePaths/…) do not apply to music.
+      generation: {
+        createdAt: Date.now(),
+        model: req.model,
+        diffusionType: FAMILY,
+        ...(req.modelProvider ? { modelProvider: req.modelProvider } : {}),
+        ...(req.diffusionName ? { diffusionName: req.diffusionName } : {}),
+        resolution: { width: 0, height: 0 },
+        referencePaths: [],
+        inputImagePaths: [],
+        ...(req.seed != null ? { seed: req.seed } : {}),
+        sessionInputs: session?.inputs ?? undefined
+      }
+    }
+    sessions.addMessage(req.sessionId, userMsg)
+    const assistantMsg: ChatMessage = {
+      id: messageId + '-a',
+      role: 'assistant',
+      text: '',
+      status: 'ok',
+      createdAt: Date.now()
+    }
+    sessions.addMessage(req.sessionId, assistantMsg)
+
+    const gen = audiocpp.generate(binary, req, {
+      model: modelPath,
+      backend: audioBackendFor(getInitState().platform?.audioRuntimeKey),
+      output: outputPath
+    }, {
+      onProgress: (step, totalSteps) => {
+        sendProgress(req.sessionId, assistantMsg.id, {
+          status: 'running',
+          step,
+          totalSteps
+        })
+      },
+      onDone: (audioPath) => {
+        activeAudioGens.delete(req.sessionId)
+        sessions.updateMessage(req.sessionId, assistantMsg.id, {
+          image: { path: audioPath, name: basename(audioPath), durationMs: Date.now() - startedAt },
+          status: 'ok'
+        })
+        sendProgress(req.sessionId, assistantMsg.id, {
+          status: 'done',
+          image: { path: audioPath, name: basename(audioPath) },
+          durationMs: Date.now() - startedAt
+        })
+      },
+      onError: (message) => {
+        log.error(`[audio] generation failed: ${message}`)
+        activeAudioGens.delete(req.sessionId)
+        sessions.updateMessage(req.sessionId, assistantMsg.id, { status: 'error' })
+        sendProgress(req.sessionId, assistantMsg.id, {
+          status: 'error',
+          error: shortGenError(message) || 'Audio generation failed'
+        })
+      }
+    })
+    activeAudioGens.set(req.sessionId, { gen, sessionId: req.sessionId, messageId: assistantMsg.id })
+    return assistantMsg.id
+  })
+
+  ipcMain.handle('audio:stop', (_e, sessionId: string): void => {
+    const entry = activeAudioGens.get(sessionId)
+    if (!entry) return
+    // The child may have exited between the close event and this call —
+    // stopping then must be a no-op, never a spurious 'stopped' event.
+    if (entry.gen.child.exitCode !== null || entry.gen.child.signalCode !== null) return
+    audiocpp.stop(entry.gen)
+    sessions.updateMessage(entry.sessionId, entry.messageId, { status: 'stopped' })
+    sendProgress(entry.sessionId, entry.messageId, { status: 'stopped' })
+    activeAudioGens.delete(sessionId)
+  })
+
+  ipcMain.handle('audio:isRunning', (_e, sessionId: string): boolean => activeAudioGens.has(sessionId))
+
   // ---------- logs ----------
   /** Serve at most the last 1 MB of latest.log (Settings â†’ Logs). */
   const LOG_TAIL_BYTES = 1024 * 1024
@@ -2782,6 +2977,8 @@ export function initDataDirs(): void {
     'bin/ffmpeg',
     // llama.cpp LLM runtime (the prompt enhancer; same outside-tmp lifecycle)
     'bin/llm',
+    // audio.cpp runtime (the text-to-music feature; same outside-tmp lifecycle)
+    'bin/audio',
     'logs'
   ]) {
     mkdirSync(join(root, d), { recursive: true })
@@ -2805,6 +3002,7 @@ export function initDataDirs(): void {
   migrateResizeLocation(root)
   mkdirSync(join(root, 'tmp', 'ffmpeg'), { recursive: true })
   mkdirSync(join(root, 'tmp', 'llm'), { recursive: true })
+  mkdirSync(join(root, 'tmp', 'audio'), { recursive: true })
   ensureModelDirs()
 }
 

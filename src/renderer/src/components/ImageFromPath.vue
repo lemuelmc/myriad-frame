@@ -24,6 +24,10 @@ const resolution = ref('')
 // Browser-decodable containers render as an inline <video> player; the
 // lightbox stays image-only.
 const isVideo = /\.(mp4|webm|mov)$/i.test(props.path)
+// Generated music (.wav, plans/audio-cpp-text-to-music.md Phase 7) renders as
+// an inline <audio> player; `src` is the media:// URL (main streams it with
+// Range support — no data-URL seek problem), and the lightbox stays image-only.
+const isAudio = /\.wav$/i.test(props.path)
 // sd-cli vid_gen writes Motion-JPEG .avi (man.txt: single-file video outputs
 // support .avi/.webm/animated .webp; the bundled runtime has no ffmpeg muxer,
 // so .mp4 is not writable). Chromium cannot demux AVI, so the component shows
@@ -72,7 +76,7 @@ onMounted(async () => {
   try {
     src.value = await window.api.imageFromPath(props.path)
     if (isAvi && src.value) extractPoster(src.value)
-    else measureResolution(src.value)
+    else if (!isAudio) measureResolution(src.value)
   } catch {
     src.value = ''
   }
@@ -114,10 +118,10 @@ onBeforeUnmount(() => {
 
 function openLightbox(e: Event): void {
   // Defensive guard: the lightbox is image-only (it renders an <img> via the
-  // data-URL path). Videos render in the dedicated <video> branch which never
-  // binds this handler, but the guard keeps a future binding from opening a
-  // broken lightbox.
-  if (isVideo || isAvi) return
+  // data-URL path). Videos/audio render in the dedicated <video>/<audio>
+  // branches which never bind this handler, but the guard keeps a future
+  // binding from opening a broken lightbox.
+  if (isVideo || isAvi || isAudio) return
   if (!props.clickable || !src.value) return
   useLightboxStore().open(props.path, e.currentTarget as HTMLElement)
 }
@@ -146,6 +150,16 @@ async function openInPlayer(): Promise<void> {
     preload="metadata"
     :style="max ? { maxWidth: max + 'px' } : {}"
     class="chat-img chat-video"
+  />
+  <!-- Generated music (.wav): inline HTML5 audio player — src is the media://
+       URL served with Range support by the privileged protocol handler. -->
+  <audio
+    v-else-if="src && isAudio"
+    :src="src"
+    controls
+    preload="metadata"
+    :style="{ width: (max ? Math.min(max, 480) : 480) + 'px', maxWidth: '100%' }"
+    class="chat-audio"
   />
   <!-- Motion-JPEG .avi: Chromium cannot demux AVI, so render the extracted
        first frame as a poster and hand playback to the system player. -->
@@ -232,6 +246,12 @@ async function openInPlayer(): Promise<void> {
 .chat-video {
   border-radius: var(--radius);
   max-height: 320px;
+}
+/* Generated music (.wav) — the HTML5 audio chrome keeps its native look;
+   only the width is constrained so a long clip stays inside the chat column. */
+.chat-audio {
+  display: block;
+  margin: 4px 0;
 }
 .avi-poster {
   position: relative;

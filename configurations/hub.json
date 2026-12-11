@@ -14,7 +14,8 @@
     "audio_to_video": {"text_input": true, "accepts": ["*.jpg, *.jpeg, *.png, *.mp3, *.ogg, *.wav, *.aiff, *.flac"]},
     "llm": {"text_input": true, "accepts": ["*.jpg, *.jpeg, *.png"]},
     "glpyh": {"text_input": true, "accepts": ["*.jpg, *.jpeg, *.png"]},
-    "video_upscaler": {"text_input": false, "accepts": ["*.jpg, *.jpeg, *.png, *.mp4, *.mov, *.avi"]}
+    "video_upscaler": {"text_input": false, "accepts": ["*.jpg, *.jpeg, *.png, *.mp4, *.mov, *.avi"]},
+    "text_to_music": {"text_input": true, "accepts": ["*.wav"]}
   },
   "model_families": [
     { "name": "qwen_image_2_1", "label": "Qwen Image 2.1", "type": "image_unified", "description": "High-quality text-to-image with strong prompt adherence and image editing" },
@@ -55,7 +56,8 @@
     { "name": "qwen3_vl_4b_instruct", "label": "Qwen3 VL 4b Instruct", "type": "llm", "description": "Compact vision-language model for efficient image analysis" },
     { "name": "fibo_2_0", "label": "Fibo 2.0", "type": "text_to_image", "description": "Fast image generation with editing capability via FLUX.2 VAE" },
     { "name": "seedvr2", "label": "SeedVR2", "type": "video_upscaler", "description": "Video upscaling with spatial latent enhancement" },
-    { "name": "pixart_sigma", "label": "PixArt Sigma", "type": "text_to_image", "description": "PixArt-Sigma DiT-based text-to-image model", "tags": ["experimental"] }
+    { "name": "pixart_sigma", "label": "PixArt Sigma", "type": "text_to_image", "description": "PixArt-Sigma DiT-based text-to-image model" },
+    { "name": "ace_step1_5", "label": "ACE-Step 1.5", "type": "text_to_music", "description": "ACE-Step 1.5 music generation model" }
   ],
   "llm_models": [
     { "name": "gemma_3_1b_it", "label": "Gemma 3 1B IT" }
@@ -130,12 +132,22 @@
     {"name": "webui", "label": "WebUI"},
     {"name": "thibaud", "label": "Thibaud"},
     {"name": "elix3r", "label": "elix3r"},
-    {"name": "pixart_alpha", "label": "PixArt-alpha"}
+    {"name": "pixart_alpha", "label": "PixArt-alpha"},
+    {"name": "audio_cpp", "label": "audio-cpp"},
+    {"name": "ace_music", "label": "ACE-MUSIC"}
   ],
   "repo": {
     "gated": [
       {"url": "https://huggingface.co/elix3r/*", "type": ["token:tos"]}
     ],
+    "embedding": {
+      "qwen3_embedding_0_6b": {
+        "provider": "ace_music",
+        "url": "https://huggingface.co/ACE-Music/Ace-Step1.5",
+        "path": "/Qwen3-Embedding-0.6B",
+        "default": "/Qwen3-Embedding-0.6B/model.safetensors"
+      }
+    },
     "vae": {
       "qwen_image_2_1": {
         "provider": "unsloth",
@@ -266,6 +278,12 @@
       "pixart_sigma": {
         "provider": "pixart_alpha",
         "url": "https://huggingface.co/PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",
+        "default": "/vae/diffusion_pytorch_model.safetensors",
+        "path": "/vae"
+      },
+      "ace_step1_5": {
+        "provider": "ace_music",
+        "url": "https://huggingface.co/ACE-Music/Ace-Step1.5",
         "default": "/vae/diffusion_pytorch_model.safetensors",
         "path": "/vae"
       }
@@ -431,6 +449,16 @@
         ],
         "default_split_file_name": "model.safetensors",
         "use_as": "t5xxl"
+      },
+      "acestep_5hz_lm_4b": {
+        "provider": "ace_music",
+        "url": "https://huggingface.co/ACE-Music/acestep-5Hz-lm-4B",
+        "path": "/",
+        "default_split_files": [
+          "model-00001-of-00002.safetensors",
+          "model-00002-of-00002.safetensors"
+        ],
+        "default_split_file_name": "acestep-5Hz-lm-4B.safetensors"
       }
     },
     "audio_encoder": {
@@ -1803,12 +1831,44 @@
         "provider": "pixart_alpha",
         "name": "pixart_alpha_pixart_sigma_xl_2_1024_ms",
         "label": "PixArt-alpha/PixArt Sigma XL-2",
-        "description": "PixArt-Sigma XL-2 1024-MS DiT text-to-image model (Experimental)",
+        "description": "PixArt-Sigma XL-2 1024-MS DiT text-to-image model",
         "inference_type": "text_to_image",
         "quant_type": "safetensor",
         "family": "pixart_sigma",
         "url": "https://huggingface.co/PixArt-alpha/PixArt-Sigma-XL-2-1024-MS",
         "path": "/transformer"
+      },
+      {
+        "provider": "audio_cpp",
+        "name": "audio_cpp_ace_step1_5_turbo",
+        "label": "audio-cpp/ACE-Step1.5 Turbo",
+        "description": "ACE-Step 1.5 Turbo GGUF quantization for music generation",
+        "inference_type": "text_to_music",
+        "quant_type": "gguf",
+        "family": "ace_step1_5",
+        "url": "https://huggingface.co/audio-cpp/audio.cpp-gguf",
+        "path": "/ACE-Step1.5-GGUF/turbo",
+        "requires": {
+          "vae": {"from": "ace_step1_5"},
+          "encoder": {"from": "acestep_5hz_lm_4b"},
+          "embedding": {"from": "qwen3_embedding_0_6b"}
+        }
+      },
+      {
+        "provider": "audio_cpp",
+        "name": "audio_cpp_ace_step1_5_base",
+        "label": "audio-cpp/ACE-Step1.5 Base",
+        "description": "ACE-Step 1.5 Base GGUF quantization for music generation",
+        "inference_type": "text_to_music",
+        "quant_type": "gguf",
+        "family": "ace_step1_5",
+        "url": "https://huggingface.co/audio-cpp/audio.cpp-gguf",
+        "path": "/ACE-Step1.5-GGUF/base",
+        "requires": {
+          "vae": {"from": "ace_step1_5"},
+          "encoder": {"from": "acestep_5hz_lm_4b"},
+          "embedding": {"from": "qwen3_embedding_0_6b"}
+        }
       }
     ]
   }

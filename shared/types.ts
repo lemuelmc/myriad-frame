@@ -17,6 +17,7 @@ export type ModelType =
   | 'audio_encoder'
   | 'audio_vae'
   | 'latent_upscaler'
+  | 'embedding'
   | 'llm'
   | 'pixel_upscaler'
   | 'adetailer'
@@ -164,6 +165,7 @@ export interface HubDiffusionEntry {
     tokenizer?:       { from: string } | { from: string; use_as: string }[]
     audio_vae?:       { from: string } | { from: string; use_as: string }[]
     latent_upscaler?: { from: string } | { from: string; use_as: string }[]
+    embedding?:       { from: string } | { from: string; use_as: string }[]
   }
   /**
    * Static multi-file catalog (WAN MoE pairs): one item = one selectable
@@ -575,6 +577,13 @@ export interface HubConfig {
     audio_vae?: Record<string, HubVaeEntry>
     /** diffusionType -> latent upscaler repo + default file (LTX 2.5 hires fix); absent when none does */
     latent_upscaler?: Record<string, HubVaeEntry>
+    /**
+     * Companion family -> embedding repo + default file (ACE-Step text
+     * conditioning); absent when none does. Keyed by the `requires.from`
+     * value (e.g. `qwen3_embedding_0_6b`) — the same resolution-key contract
+     * every other repo section follows.
+     */
+    embedding?: Record<string, HubVaeEntry>
     /** GROUP -> array of pixel-upscaler repo entries (ESRGAN via `sd-cli -M upscale`); absent when none configured */
     pixel_upscaler?: Record<string, HubPixelUpscalerEntry[]>
     /** list of downloadable diffusion model quantizations */
@@ -719,6 +728,12 @@ export interface SamplingDefaults {
 
 export type SamplingConfig = Record<string, SamplingDefaults>
 
+/** The on-disk sampling.json file shape (wrapper with updatedOn + inner config). */
+export interface SamplingFileConfig {
+  updatedOn: string
+  sampling: SamplingConfig
+}
+
 /**
  * Flat scalar override shape — what `settings.json` (per-type sampling
  * overrides) and the session file (`session.inputs.sampling`) store. Values
@@ -787,19 +802,19 @@ export const FALLBACK_SAMPLING: SamplingDefaults = {
   frames: { show: false, max: 0, default: 0 },
   frame_rate: { show: false, max: 0, default: 0 },
   control_video: { show: false, default: null },
-  strength: { show: true, default: 0.75 },
-  steps: { show: true, default: 25 },
+  strength: { show: false, default: 0.75 },
+  steps: { show: false, default: 25 },
   high_steps: { show: false, default: null },
-  cfg: { show: true, default: 1.0 },
+  cfg: { show: false, default: 1.0 },
   high_cfg: { show: false, default: null },
-  sampler: { show: true, default: 'euler' },
+  sampler: { show: false, default: 'euler' },
   high_sampler: { show: false, default: null },
-  scheduler: { show: true, default: null },
-  width: { show: true, default: 1024 },
-  height: { show: true, default: 1024 },
-  negative: { show: true, default: null },
+  scheduler: { show: false, default: null },
+  width: { show: false, default: 1024 },
+  height: { show: false, default: 1024 },
+  negative: { show: false, default: null },
   positive_prompt: { show: true, required: true },
-  flow_shift: { show: true, default: null },
+  flow_shift: { show: false, default: null },
   allow_inpainting: { show: false },
   allow_painting: { show: false },
   image_upscaler: { show: false },
@@ -1102,6 +1117,7 @@ export interface CatalogEntry {
     tokenizer?:       string | { from: string; useAs: string }[]
     audio_vae?:       string | { from: string; useAs: string }[]
     latent_upscaler?: string | { from: string; useAs: string }[]
+    embedding?:       string | { from: string; useAs: string }[]
   }
   /**
    * Model source provenance + download-time routing key (e.g. 'huggingface') —
@@ -1448,6 +1464,18 @@ export interface SessionInputs {
   sampling?: SessionSamplingOverride | null
   /** per-session LoRA config; absent = off (no lora flags at spawn); null clears */
   lora?: SessionLora | null
+  /**
+   * Music-generation fields (audio.cpp `ace_step1_5` text2music route):
+   * vocal lyrics (optional) + target duration in seconds (`-1` = planner
+   * auto). Persisted per session so a music session restores its composer
+   * state; consumed only by the `audio:generate` handler, never by the
+   * image pipeline.
+   */
+  musicLyrics?: string
+  /** target duration in seconds (-1 = planner/model auto); null/absent ⇒ auto */
+  musicDuration?: number | null
+  /** RNG seed for the music route; null/absent ⇒ fresh random per run */
+  musicSeed?: number | null
   /** per-session ADetailer settings; absent = disabled, null clears */
   adetailer?: AdetailerSettings | null
   /** per-session IP Adapter settings; absent = disabled, null clears */
@@ -1607,7 +1635,7 @@ export interface PerformanceSettings {
 
 // ---------- companions (requires) ----------
 
-/** The seven companion kinds a diffusion entry's `requires` block may declare. */
+/** The companion kinds a diffusion entry's `requires` block may declare. */
 export type CompanionKind =
   | 'vae'
   | 'encoder'
@@ -1616,6 +1644,7 @@ export type CompanionKind =
   | 'tokenizer'
   | 'audio_vae'
   | 'latent_upscaler'
+  | 'embedding'
 
 /**
  * One resolved companion reference: the family the companion file resolves
@@ -1639,7 +1668,11 @@ export const COMPANION_USE_AS_DEFAULTS: Record<CompanionKind, string> = {
   vision: 'llm_vision',
   tokenizer: 'tokenizer',
   audio_vae: 'audio-vae',
-  latent_upscaler: 'hires-upscaler'
+  latent_upscaler: 'hires-upscaler',
+  // INERT at spawn — the audio.cpp handler emits no companion flags (the
+  // ACE-Step GGUF is self-contained); the entry only keeps the shape uniform,
+  // exactly like the latent_upscaler note above.
+  embedding: 'embedding'
 }
 
 // ---------- generation ----------
@@ -1815,6 +1848,38 @@ export interface GenerationRequest {
   }
 }
 
+/**
+ * Renderer → main payload for `audio:generate` (the audio.cpp text-to-music
+ * route). Deliberately a DEDICATED shape — music fields are NOT bolted onto
+ * `GenerationRequest` (the image pipeline's descriptor/channel machinery does
+ * not apply; plans/audio-cpp-text-to-music.md §D2).
+ */
+export interface AudioGenerationRequest {
+  sessionId: string
+  /** the music prompt (--text) */
+  prompt: string
+  /** vocal lyrics (--lyrics); empty/absent ⇒ no flag (instrumental) */
+  lyrics?: string
+  /** target duration in seconds (--duration-seconds); `-1` = planner/model auto; null/absent ⇒ omit the flag */
+  durationSeconds?: number | null
+  /** RNG seed (--seed); null/absent ⇒ a fresh random value is emitted per run (reproducibility + UI-toggle parity) */
+  seed?: number | null
+  /** diffusion model FILE name (CatalogEntry.name — the GGUF basename) */
+  model: string
+  /** diffusion family of the selected model (e.g. 'ace_step1_5') */
+  diffusionType: string
+  /** provider key of the selected variant (hub.json) — disambiguates a basename collision */
+  modelProvider?: string
+  /** the hub.json diffusion entry's `name` (e.g. 'audio_cpp_ace_step1_5_turbo') — pins the EXACT entry */
+  diffusionName?: string
+}
+
+/** Result of `audio:generate` — the generated .wav under data/output/<sessionId>/. */
+export interface AudioGenerationResult {
+  path: string
+  name: string
+}
+
 /** Renderer → main payload for `masks:save` (inpaint / outpaint / paint dialog Save). */
 export interface MaskSaveRequest {
   /** 'paint' carries the MERGED background+strokes image in `maskPng` (brush
@@ -1914,6 +1979,14 @@ export interface PlatformInfo {
    * platform has no LLM runtime (the Enhance feature reports that).
    */
   llmRuntimeKey?: string
+  /**
+   * audio.cpp runtime platform key (audio.cpp build vocabulary — separate
+   * from both the sd-cli `runtimeKey` and the llama.cpp one), e.g.
+   * 'windows_cuda13' (a `_dep` cudart companion key rides alongside it).
+   * Undefined when the platform has no audio.cpp runtime (the music feature
+   * reports that).
+   */
+  audioRuntimeKey?: string
 }
 
 // ---------- runtime ----------
@@ -2023,6 +2096,30 @@ export interface LlmRuntimeConfig {
   releases: Record<string, Record<string, string>>
 }
 
+/**
+ * audio.cpp runtime config (configurations/audio_runtime.json) — the same
+ * shape as `LlmRuntimeConfig`: `releases` maps a semver-ish version key
+ * (e.g. '0.9.8') -> platform key -> archive URL. A `*_dep` companion key
+ * (e.g. `windows_cuda13_dep`) carries the CUDA runtime DLLs and is extracted
+ * into the SAME directory as the main archive.
+ */
+export interface AudioRuntimeConfig {
+  /** "last updated" marker carried by the file as-is */
+  updatedOn: string
+  /** version key (e.g. '0.9.8') -> platform key -> archive URL */
+  releases: Record<string, Record<string, string>>
+}
+
+/** Shape returned by `audio:status` (the audio runtime install row). */
+export interface AudioStatusInfo {
+  /** selected audio.cpp version key (e.g. '0.9.8'); undefined when the platform has no key */
+  version?: string
+  /** true when the audiocpp_cli binary is installed on disk */
+  installed: boolean
+  /** the resolved platform key (e.g. 'windows_cuda13'); undefined when the platform has no key */
+  platformKey?: string
+}
+
 /** Result of `llm:enhance` — the enhanced prompt text. */
 export interface LlmEnhanceResult {
   text: string
@@ -2041,7 +2138,7 @@ export interface LlmStatusInfo {
 }
 
 // ---------- init pipeline ----------
-export type InitStage = 'platform' | 'runtime' | 'ffmpeg' | 'llm' | 'catalog' | 'done'
+export type InitStage = 'platform' | 'runtime' | 'ffmpeg' | 'llm' | 'audio' | 'catalog' | 'done'
 
 export interface InitStatus {
   stage: InitStage

@@ -139,6 +139,39 @@ export function llmRuntimeKeyFor(
   }
 }
 
+/**
+ * audio.cpp runtime platform key (audio.cpp build vocabulary — separate from
+ * both the sd-cli `runtimeKey` and the llama.cpp key sets; the three key sets
+ * differ). Mirrors the sd-cli mapping where the vocabularies overlap (AMD on
+ * Windows/Linux → Vulkan, consistent with `runtimeKeyFor`). CUDA variant
+ * choice: `windows_cuda13` is preferred when the detected driver supports it,
+ * else `windows_cuda12` (both are real binary builds; a `_dep` cudart
+ * companion key rides alongside either — see audio-runtime.ts). Linux has no
+ * published CUDA build (the cuda13/cuda12 keys are Windows-only), so nvidia on
+ * Linux maps to `linux_vulkan`. Returns undefined when the platform has no
+ * audio.cpp runtime — the music feature reports that non-fatally.
+ */
+export function audioRuntimeKeyFor(
+  os: PlatformInfo['os'],
+  gpu: PlatformInfo['gpu'],
+  arch: string,
+  cudaVersion?: 'cuda13' | 'cuda12'
+): string | undefined {
+  switch (os) {
+    case 'win32':
+      if (arch === 'arm64') return undefined
+      if (gpu === 'nvidia') return cudaVersion === 'cuda12' ? 'windows_cuda12' : 'windows_cuda13'
+      if (gpu === 'amd') return 'windows_vulkan'
+      return 'windows_cpu'
+    case 'darwin':
+      return arch === 'arm64' ? 'macos_arm' : 'macos_cpu'
+    case 'linux':
+      if (arch === 'arm64') return undefined
+      if (gpu === 'nvidia' || gpu === 'amd') return 'linux_vulkan'
+      return 'linux_cpu'
+  }
+}
+
 export async function detectPlatform(): Promise<PlatformInfo> {
   const os: PlatformInfo['os'] =
     process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
@@ -162,5 +195,9 @@ export async function detectPlatform(): Promise<PlatformInfo> {
 
   const runtimeKey = runtimeKeyFor(os, gpu)
   const llmRuntimeKey = llmRuntimeKeyFor(os, gpu, process.arch)
-  return { os, gpu, gpuDetail: detail, runtimeKey, llmRuntimeKey }
+  // v1: no driver-version detection here (detectWindowsGpu only detects the
+  // vendor), so nvidia Windows defaults to the cuda13 build — the newest
+  // published line. A future driver probe can pass cudaVersion='cuda12'.
+  const audioRuntimeKey = audioRuntimeKeyFor(os, gpu, process.arch)
+  return { os, gpu, gpuDetail: detail, runtimeKey, llmRuntimeKey, audioRuntimeKey }
 }

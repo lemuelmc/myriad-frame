@@ -19,13 +19,15 @@ import { dirname, join } from 'node:path'
 import type {
   AllConfigs,
   ApplicationConfig,
+  AudioRuntimeConfig,
   FfmpegConfig,
   HubConfig,
   LlmRuntimeConfig,
   ResolutionConfig,
   ResolutionEntry,
   RuntimeConfig,
-  SamplingConfig
+  SamplingConfig,
+  SamplingFileConfig
 } from '@shared/types'
 import { dataRoot } from './data'
 
@@ -580,6 +582,51 @@ export function validateHubConfig(cfg: unknown): string | undefined {
     }
   }
 
+  // Optional: absent is valid; present-must-be-valid (ACE-Step embedding —
+  // same rules as repo.audio_vae: url/provider/label/source/domain +
+  // default-or-split-shape). Keyed by the `requires.from` value (e.g.
+  // 'qwen3_embedding_0_6b') — the same resolution-key contract every other
+  // repo section follows.
+  const embedding = repoObj['embedding']
+  if (embedding !== undefined) {
+    if (embedding === null || typeof embedding !== 'object' || Array.isArray(embedding)) {
+      return 'hub config "repo.embedding" must be an object when present'
+    }
+    for (const [key, v] of Object.entries(embedding as Record<string, unknown>)) {
+      if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+        return `repo.embedding["${key}"] must be an object`
+      }
+      const vo = v as Record<string, unknown>
+      if (
+        typeof vo['url'] !== 'string' ||
+        vo['url'] === '' ||
+        !vo['url'].startsWith('https://')
+      ) {
+        return `repo.embedding["${key}"].url must be a non-empty string starting with https://`
+      }
+      // Split-file shape: `default_split_files` + `default_split_file_name`
+      // replaces the single `default` (mutually exclusive — see the shared
+      // validator).
+      const splitErr = validateSplitShape(vo, `repo.embedding["${key}"]`)
+      if (splitErr) return splitErr
+      if (vo['default_split_files'] === undefined && (typeof vo['default'] !== 'string' || vo['default'] === '')) {
+        return `repo.embedding["${key}"].default must be a non-empty string (or carry a default_split_files split shape)`
+      }
+      if (vo['provider'] !== undefined && typeof vo['provider'] !== 'string') {
+        return `repo.embedding["${key}"].provider must be a string when present`
+      }
+      if (vo['label'] !== undefined && typeof vo['label'] !== 'string') {
+        return `repo.embedding["${key}"].label must be a string when present`
+      }
+      if (vo['source'] !== undefined && typeof vo['source'] !== 'string') {
+        return `repo.embedding["${key}"].source must be a string when present`
+      }
+      if (vo['domain'] !== undefined && typeof vo['domain'] !== 'string') {
+        return `repo.embedding["${key}"].domain must be a string when present`
+      }
+    }
+  }
+
   // Optional: absent is valid; present-must-be-valid (pixel upscaler —
   // ESRGAN models for `sd-cli -M upscale`). DIFFERENT from the other repo
   // sections: a GROUP → ARRAY map (group key = the catalog family, e.g.
@@ -759,9 +806,16 @@ export function validateHubConfig(cfg: unknown): string | undefined {
       }
       for (const [kind, v] of Object.entries(req as Record<string, unknown>)) {
         if (
-          !['vae', 'encoder', 'audio_encoder', 'vision', 'tokenizer', 'audio_vae', 'latent_upscaler'].includes(
-            kind
-          )
+          ![
+            'vae',
+            'encoder',
+            'audio_encoder',
+            'vision',
+            'tokenizer',
+            'audio_vae',
+            'latent_upscaler',
+            'embedding'
+          ].includes(kind)
         ) {
           return `repo.diffusion[${i}].requires.${kind} is not a known companion kind`
         }
@@ -1172,7 +1226,8 @@ export function resetHubConfig(): void {
 }
 
 export function loadSamplingConfig(): SamplingConfig {
-  return readJson<SamplingConfig>(join(getAppRoot(), 'sampling.json'))
+  const file = readJson<SamplingFileConfig>(join(getAppRoot(), 'sampling.json'))
+  return file.sampling
 }
 
 /**
@@ -1434,6 +1489,17 @@ export function loadFfmpegConfig(): FfmpegConfig {
  */
 export function loadLlmRuntimeConfig(): LlmRuntimeConfig {
   return readJson<LlmRuntimeConfig>(join(getAppRoot(), 'llm_runtime.json'))
+}
+
+/**
+ * The bundled `configurations/audio_runtime.json`: audio.cpp release archives
+ * per platform (the text-to-music runtime). Bundled file only — no override /
+ * Check / Reset UI for v1 (the ffmpeg.json / llm_runtime.json contract).
+ * Throws when missing — same loud-failure contract as `loadApplicationConfig()`
+ * for a file that must always exist in the bundle.
+ */
+export function loadAudioRuntimeConfig(): AudioRuntimeConfig {
+  return readJson<AudioRuntimeConfig>(join(getAppRoot(), 'audio_runtime.json'))
 }
 
 export function loadAllConfigs(): AllConfigs {
