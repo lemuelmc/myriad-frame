@@ -7,6 +7,7 @@ License: Apache License 2.0 — permissive; allows use, modification, and distri
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
+  AceStepSamplingValues,
   AudioGenerationRequest,
   CatalogEntry,
   ChatMessage,
@@ -22,10 +23,14 @@ import type {
   AdetailerSettings
 } from '@shared/types'
 import {
+  ACE_STEP_FALLBACK,
+  ACE_STEP_ROUTE_ELIGIBILITY,
+  ACE_STEP_SAMPLING_KEY_MAP,
   DOWNLOAD_ABORTED_MESSAGE,
   FALLBACK_SAMPLING,
   applySamplingOverrides,
-  isValidSeed
+  isValidSeed,
+  normalizeAceStepOverrides
 } from '@shared/types'
 import { useAppStore } from '../stores/app'
 import { useResizeStore } from '../stores/resize'
@@ -53,6 +58,7 @@ import ResolutionSelectorDialog from './ResolutionSelectorDialog.vue'
 import { matchesPresetDimensions } from './resolutionMath'
 import NegativePromptDialog from './NegativePromptDialog.vue'
 import SessionSamplingDialog from './SessionSamplingDialog.vue'
+import MusicSamplingDialog from './MusicSamplingDialog.vue'
 import LoraDialog from './LoraDialog.vue'
 import InpaintDialog from './InpaintDialog.vue'
 import OutpaintDialog, { type OutpaintMargins } from './OutpaintDialog.vue'
@@ -126,6 +132,10 @@ const pickerOpen = ref(false)
 // Negative-prompt + sampling-override + lora dialogs.
 const negOpen = ref(false)
 const samplingOpen = ref(false)
+// Music sampling dialog (plans/ace-step-sampling-support.md Phase 6) — the
+// music counterpart of samplingOpen, opened by the composer's "Music sampling"
+// button when isMusicMode.
+const musicSamplingOpen = ref(false)
 const loraOpen = ref(false)
 const adetailerOpen = ref(false)
 const ipAdapterOpen = ref(false)
@@ -160,6 +170,14 @@ const musicLyrics = ref('')
 const musicDuration = ref<number | null>(null)
 const musicSeed = ref<number | null>(null)
 const musicSeedRandom = ref(true)
+// Music sampling payload (plans/ace-step-sampling-support.md Phase 6): the
+// dialog's materialized snapshot persisted as session.inputs.musicSampling,
+// plus the single-valued music audio channels (source WAV + timbre WAV — the
+// music-local twins of the image-side audioPath/audioRefPaths, which ride
+// gen:start and are NOT reused here) and the music-local LoRA pick.
+const musicSampling = ref<AceStepSamplingValues | null>(null)
+const musicAudioInput = ref('')
+const musicAudioReference = ref('')
 
 /** Resolution identity — width+height, matching how restores match entries. */
 function sameResolution(
@@ -195,6 +213,37 @@ function persistInputs(sessionId: string | null, patch: SessionInputs): void {
   if (patch.musicSeed !== undefined) {
     if (typeof patch.musicSeed === 'number' && isValidSeed(patch.musicSeed)) merged.musicSeed = patch.musicSeed
     else delete merged.musicSeed
+  }
+  // Music sampling keys (plans/ace-step-sampling-support.md Phase 6) — the
+  // renderer-side twin of the sessions.ts setInputs whitelist (BOTH gates must
+  // be extended for a new key to persist). Snapshots are plain objects (the
+  // dialog's Save emits a fresh plain object; never a reactive Proxy — the
+  // structured-clone DataCloneError trap documented on the resolution arm).
+  if (patch.musicSampling !== undefined) {
+    if (patch.musicSampling) {
+      merged.musicSampling = JSON.parse(JSON.stringify(patch.musicSampling)) as AceStepSamplingValues
+    } else {
+      delete merged.musicSampling
+    }
+  }
+  if (patch.musicAudioInput !== undefined) {
+    if (patch.musicAudioInput.trim()) merged.musicAudioInput = patch.musicAudioInput
+    else delete merged.musicAudioInput
+  }
+  if (patch.musicAudioReference !== undefined) {
+    if (patch.musicAudioReference.trim()) merged.musicAudioReference = patch.musicAudioReference
+    else delete merged.musicAudioReference
+  }
+  if (patch.musicLora !== undefined) {
+    if (patch.musicLora && typeof patch.musicLora.path === 'string' && patch.musicLora.path.trim()) {
+      merged.musicLora = { path: patch.musicLora.path }
+    } else {
+      delete merged.musicLora
+    }
+  }
+  if (patch.musicLoraScale !== undefined) {
+    if (typeof patch.musicLoraScale === 'number' && Number.isFinite(patch.musicLoraScale)) merged.musicLoraScale = patch.musicLoraScale
+    else delete merged.musicLoraScale
   }
   // family: the NEW key for the model's diffusion family — new saves carry
   // `family` INSTEAD of `diffusionType` (the legacy key is dropped here so a
@@ -272,7 +321,14 @@ const isMusicMode = computed(() => {
   const dt = modelEntry.value?.diffusionType
   if (!dt) return false
   const families = appStore.configs?.hub.model_families ?? []
-  return families.find((f) => f.name === dt)?.type === 'text_to_music'
+  const family = families.find((f) => f.name === dt)
+  // Fallback: the selected model's family NAME itself is the ACE-Step music
+  // family (sampling.json descriptor key 'ace_step1_5' / hub family
+  // 'ace_step_1_5') — covers a hub override whose model_families entry is
+  // missing/renamed, where the type lookup alone would silently flip the
+  // composer back to image mode.
+  if (dt === 'ace_step_1_5' || dt === 'ace_step1_5') return true
+  return family?.type === 'text_to_music'
 })
 // A generated music artifact (.wav) — routed to the <audio controls> branch of
 // ImageFromPath, and excluded from image-only actions (lightbox / save / use as
@@ -1473,6 +1529,11 @@ watch(
       musicSeed.value = null
       musicSeedRandom.value = true
     }
+    // Music sampling keys (Phase 6) — restored on EVERY branch like the music
+    // fields above: the dialog snapshot + the single-valued audio channels.
+    musicSampling.value = inputs?.musicSampling ?? null
+    musicAudioInput.value = inputs?.musicAudioInput ?? ''
+    musicAudioReference.value = inputs?.musicAudioReference ?? ''
     if (!inputs || !inputs.model) {
       // Absent inputs: blank composer — sessions without saved inputs start
       // blank (no inheritance, no backfill). Clearing the model cascades the
@@ -2056,6 +2117,9 @@ async function generateMusic(): Promise<void> {
     toast('Enter a prompt', 'error')
     return
   }
+  // Route-aware send validation (D3) — mirrors the audio:generate handler's
+  // Phase 4 checks; toasts the first violation.
+  if (!validateMusicRoute()) return
   if (starting) return
   starting = true
   try {
@@ -2092,6 +2156,13 @@ async function generateMusic(): Promise<void> {
       ...(musicDuration.value && musicDuration.value > 0 ? { durationSeconds: musicDuration.value } : {}),
       // random mode ⇒ omit (main emits a fresh seed); fixed mode pins it.
       ...(musicSeedRandom.value ? {} : typeof musicSeed.value === 'number' ? { seed: musicSeed.value } : {}),
+      // Sampling payload (Phase 6): the dialog's materialized snapshot (a
+      // plain object — never a reactive Proxy); main merges it over the
+      // sampling.json defaults (effectiveAceStepSampling).
+      ...(musicSampling.value ? { sampling: musicSampling.value } : {}),
+      // Music audio channels (D3a virtual keys) — .wav-only single values.
+      ...(musicAudioInput.value.trim() ? { audioInputPath: musicAudioInput.value.trim() } : {}),
+      ...(musicAudioReference.value.trim() ? { audioReferencePath: musicAudioReference.value.trim() } : {}),
       model: modelEntry.value.name,
       diffusionType: modelEntry.value.diffusionType,
       modelProvider: modelEntry.value.provider,
@@ -2131,6 +2202,35 @@ async function generateMusic(): Promise<void> {
 function sendOrGenerate(): void {
   if (isMusicMode.value) void generateMusic()
   else void generate()
+}
+
+/** The music audio:preview (Phase 7 — same flags audio:generate would emit,
+ *  no spawn; debug.preview-gated in the template). */
+async function previewMusic(): Promise<void> {
+  if (!modelEntry.value || !sessionsStore.activeId) return
+  busy.value = true
+  try {
+    const res = await window.api.audioPreview({
+      sessionId: sessionsStore.activeId,
+      prompt: prompt.value.trim(),
+      lyrics: musicLyrics.value.trim() || undefined,
+      durationSeconds: musicDuration.value > 0 ? musicDuration.value : undefined,
+      seed: musicSeed.value,
+      model: modelEntry.value.name,
+      diffusionType: modelEntry.value.diffusionType,
+      modelProvider: modelEntry.value.provider,
+      ...(hubEntryNameFor(modelEntry.value) ? { diffusionName: hubEntryNameFor(modelEntry.value) } : {}),
+      sampling: musicSampling.value ?? undefined,
+      audioInputPath: musicAudioInput.value || undefined,
+      audioReferencePath: musicAudioReference.value || undefined
+    })
+    console.log('[audiocpp_cli]', res.command)
+    toast(`Preview: ${res.args.length} args — full command in the console`, 'ok')
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 'err')
+  } finally {
+    busy.value = false
+  }
 }
 
 async function preview(): Promise<void> {
@@ -2270,6 +2370,150 @@ async function onSaveControlNet(draft: SessionControlNet | null): Promise<void> 
   if (!id) return
   await sessionsStore.setInputs(id, { controlNet: draft })
   controlNetOpen.value = false
+}
+
+/** Music popover rows (Risk #13): the resolved music sampling — route +
+ *  seed/duration (composer-owned) + every SET value of the musicSampling
+ *  snapshot, labeled from the shared key map. Empty snapshot ⇒ route +
+ *  seed/duration only (the descriptor defaults apply). */
+const musicSamplingRows = computed(() => {
+  const rows: { label: string; value: string; title?: string }[] = []
+  rows.push({ label: 'Route', value: musicRoute.value })
+  rows.push({ label: 'Seed', value: isValidSeed(musicSeed.value) ? `fixed ${musicSeed.value}` : 'random' })
+  rows.push({ label: 'Duration', value: musicDuration.value && musicDuration.value > 0 ? `${musicDuration.value} s` : 'auto' })
+  const s = musicSampling.value
+  if (s) {
+    for (const [field, value] of Object.entries(s)) {
+      if (value == null || value === '') continue
+      // Reverse-lookup a label from the key map (field → json key).
+      let label = field
+      for (const [jsonKey, f] of Object.entries(ACE_STEP_SAMPLING_KEY_MAP)) {
+        if (f === field) { label = jsonKey; break }
+      }
+      rows.push({ label, value: String(value) })
+    }
+  }
+  if (musicAudioInput.value) rows.push({ label: 'Source audio', value: baseName(musicAudioInput.value), title: musicAudioInput.value })
+  if (musicAudioReference.value) rows.push({ label: 'Reference audio', value: baseName(musicAudioReference.value), title: musicAudioReference.value })
+  const loraPath = sessionsStore.active?.inputs?.musicLora?.path
+  if (loraPath) rows.push({ label: 'LoRA', value: baseName(loraPath), title: loraPath })
+  const sessionId = sessionsStore.active?.id
+  if (sessionId) rows.push({ label: 'Session', value: sessionId, title: `data/sessions/${sessionId}.json` })
+  return rows
+})
+
+/** Music sampling dialog Save (plans/ace-step-sampling-support.md Phase 6):
+ *  the dialog's materialized snapshot (already normalized + route-stripped —
+ *  a PLAIN object, never a reactive Proxy) persists as session.inputs
+ *  .musicSampling; null (Reset) clears it. */
+async function onSaveMusicSampling(snapshot: AceStepSamplingValues | null): Promise<void> {
+  const id = sessionsStore.activeId
+  if (!id) return
+  musicSampling.value = snapshot
+  await sessionsStore.setInputs(id, { musicSampling: snapshot })
+  musicSamplingOpen.value = false
+}
+/** The dialog's direct-writes (D1/D7 single storage): seed / duration / LoRA
+ *  persist through their own inputs — never inside the snapshot. */
+function onMusicSeed(seed: number | null): void {
+  const id = sessionsStore.activeId
+  if (!id) return
+  musicSeed.value = isValidSeed(seed) ? seed : null
+  musicSeedRandom.value = !isValidSeed(seed)
+  persistInputs(id, { musicSeed: seed })
+}
+function onMusicDuration(duration: number | null): void {
+  const id = sessionsStore.activeId
+  if (!id) return
+  musicDuration.value = duration && duration > 0 ? duration : null
+  persistInputs(id, { musicDuration })
+}
+function onMusicLora(pick: { path: string; scale: number | null }): void {
+  const id = sessionsStore.activeId
+  if (!id) return
+  persistInputs(id, {
+    musicLora: pick.path ? { path: pick.path } : null,
+    musicLoraScale: pick.scale
+  })
+}
+
+/** Music channel pickers (.wav-only — NOT the image-side audioPath/audioRefPaths
+ *  pickers, which accept mp3/ogg/flac and ride gen:start). Single-valued
+ *  channels: the latest pick wins; persisted through persistInputs (the
+ *  renderer-side twin of the sessions.ts whitelist). */
+async function addMusicAudioInput(): Promise<void> {
+  const picked = await window.api.pickMedia([{ name: 'WAV audio', extensions: ['wav'] }])
+  if (!picked.length) return
+  musicAudioInput.value = picked[0]
+  persistInputs(sessionsStore.activeId, { musicAudioInput: picked[0] })
+}
+function clearMusicAudioInput(): void {
+  musicAudioInput.value = ''
+  persistInputs(sessionsStore.activeId, { musicAudioInput: '' })
+}
+async function addMusicAudioReference(): Promise<void> {
+  const picked = await window.api.pickMedia([{ name: 'WAV audio', extensions: ['wav'] }])
+  if (!picked.length) return
+  musicAudioReference.value = picked[0]
+  persistInputs(sessionsStore.activeId, { musicAudioReference: picked[0] })
+}
+function clearMusicAudioReference(): void {
+  musicAudioReference.value = ''
+  persistInputs(sessionsStore.activeId, { musicAudioReference: '' })
+}
+
+/** Resolved music route (the persisted snapshot's task → CLI route spelling;
+ *  mirrors MusicSamplingDialog's routeFor — text_to_music→text2music,
+ *  cover_no_fsq→cover-nofsq, others identity). Drives the source-audio
+ *  button's visibility (text2music IGNORES source audio — D3a) and the send
+ *  validation. */
+const musicRoute = computed<string>(() => {
+  const t = musicSampling.value?.task
+  if (typeof t === 'string' && t.trim()) {
+    const v = t.trim()
+    if (v === 'text_to_music') return 'text2music'
+    if (v === 'cover_no_fsq') return 'cover-nofsq'
+    return v
+  }
+  return 'text2music'
+})
+/** "Add source audio" gate: the music descriptor's audio_input `show` AND
+ *  route-eligible (hidden on text2music, which ignores source audio — D3). */
+const musicAllowAudioInput = computed(
+  () => isMusicMode.value && musicRoute.value !== 'text2music' && appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show === true
+)
+const musicAllowAudioReference = computed(
+  () => isMusicMode.value && appStore.configs?.sampling?.ace_step_1_5?.audio_reference?.show === true
+)
+
+/** Route-aware send validation (D3) — mirrors the audio:generate handler's
+ *  Phase 4 route validation; toasts the first violation and returns false. */
+function validateMusicRoute(): boolean {
+  const s = musicSampling.value
+  const r = musicRoute.value
+  const codes = typeof s?.audioCodes === 'string' ? s.audioCodes.trim() : ''
+  // audio_codes satisfies the source-input requirement on any audio-requiring
+  // route (ace_step.md line 3) — lego is the live substitution case (Risk #16).
+  const audioRequired = ['lego', 'extract', 'cover', 'cover-nofsq', 'repaint'].includes(r) && !codes
+  if (audioRequired && !musicAudioInput.value.trim()) {
+    toast(`Route '${r}' requires a source audio file. Use "Add source audio" to attach one.`, 'error')
+    return false
+  }
+  if (r === 'repaint') {
+    if (typeof s?.repaintStart !== 'number' || typeof s?.repaintEnd !== 'number') {
+      toast('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.', 'error')
+      return false
+    }
+  }
+  if (
+    typeof s?.vaeTileFrames === 'number' &&
+    typeof s?.vaeTileOverlapFrames === 'number' &&
+    2 * s.vaeTileOverlapFrames >= s.vaeTileFrames
+  ) {
+    toast(`VAE tile overlap (${s.vaeTileOverlapFrames}) must be less than half the tile capacity (${s.vaeTileFrames}).`, 'error')
+    return false
+  }
+  return true
 }
 
 const lastMessage = computed(() => {
@@ -2931,6 +3175,13 @@ function fmtBytes(n: number): string {
             </svg>
             Preview
           </button>
+          <button v-if="appStore.configs?.application.debug?.preview && isMusicMode && modelEntry" class="gen-btn preview-btn" :disabled="!prompt.trim() || busy" @click="previewMusic()" title="Show full audiocpp_cli command line without running">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            Preview
+          </button>
         </div>
 
         <div class="composer-tools">
@@ -2958,6 +3209,42 @@ function fmtBytes(n: number): string {
               <rect x="3" y="3" width="18" height="18" rx="2" />
               <circle cx="8.5" cy="8.5" r="1.5" />
               <path d="m21 15-5-5L5 21" />
+            </svg>
+          </button>
+          <!-- Music channels (Phase 6): source audio (--audio, hidden on
+               text2music which ignores it — D3) and timbre reference audio
+               (--request-option reference_audio, all routes). MUSIC-LOCAL
+               single-valued refs — NOT the image-side audioPath/audioRefPaths
+               (they ride gen:start and accept mp3/ogg/flac). -->
+          <button
+            v-if="musicAllowAudioInput"
+            class="icon"
+            :class="{ active: !!musicAudioInput }"
+            title="Add source audio (WAV)"
+            aria-label="Add source audio"
+            :disabled="busy"
+            @click="musicAudioInput ? clearMusicAudioInput() : addMusicAudioInput()"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+            </svg>
+          </button>
+          <button
+            v-if="musicAllowAudioReference"
+            class="icon"
+            :class="{ active: !!musicAudioReference }"
+            title="Add reference audio (WAV — timbre conditioning)"
+            aria-label="Add reference audio"
+            :disabled="busy"
+            @click="musicAudioReference ? clearMusicAudioReference() : addMusicAudioReference()"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+              <path d="M2 2l20 20" />
             </svg>
           </button>
           <!-- Video-era channels (WAN): driving audio (S2V), control-frames
@@ -3071,8 +3358,8 @@ function fmtBytes(n: number): string {
               <path d="M4.9 4.9l14.2 14.2" />
             </svg>
           </button>
-          <!-- Sampling override — image/video generations only; the music flow
-               has its own seed/duration fields and no sampling.json surface. -->
+          <!-- Sampling override — image/video generations only; music sessions
+               open the dedicated Music sampling dialog instead (Phase 6). -->
           <button
             v-if="!isMusicMode"
             class="icon"
@@ -3090,7 +3377,30 @@ function fmtBytes(n: number): string {
               <circle cx="11" cy="18" r="2" fill="currentColor" />
             </svg>
           </button>
+          <!-- Music sampling (Phase 6) — replaces the image sampling-override
+               suppression for music sessions; opens MusicSamplingDialog. -->
           <button
+            v-if="isMusicMode"
+            class="icon"
+            :class="{ active: !!musicSampling }"
+            title="Music sampling"
+            aria-label="Music sampling"
+            aria-haspopup="dialog"
+            :disabled="busy || !sessionsStore.activeId"
+            @click="musicSamplingOpen = true"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 6h16M4 12h16M4 18h16" />
+              <circle cx="9" cy="6" r="2" fill="currentColor" />
+              <circle cx="16" cy="12" r="2" fill="currentColor" />
+              <circle cx="11" cy="18" r="2" fill="currentColor" />
+            </svg>
+          </button>
+          <!-- Image LoRA (inputs.lora dir semantics) — HIDDEN for music
+               sessions (Risk #14): music uses the music-local musicLora pick
+               inside the Music sampling dialog's LoRA row. -->
+          <button
+            v-if="!isMusicMode"
             class="icon"
             :class="{ active: (sessionsStore.active?.inputs?.lora?.mode ?? 'off') !== 'off' }"
             title="LoRA"
@@ -3298,6 +3608,9 @@ function fmtBytes(n: number): string {
               <path d="m6 9 6 6 6-6" />
             </svg>
           </button>
+          <!-- Sampling hover popover — image/video only (Risk #13): music
+               sessions render a dedicated branch off the musicSampling
+               snapshot so image-style rows never leak through. -->
           <div v-if="sessionSampling && !isMusicMode" class="sampling-info ml-auto">
             <button class="icon sampling-info-btn" title="Sampling settings" aria-label="Sampling settings">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -3314,6 +3627,29 @@ function fmtBytes(n: number): string {
               <table>
                 <tbody>
                   <tr v-for="row in samplingRows" :key="row.label">
+                    <th>{{ row.label }}</th>
+                    <td :title="row.title">{{ row.value }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div v-else-if="isMusicMode" class="sampling-info ml-auto">
+            <button class="icon sampling-info-btn" title="Music sampling settings" aria-label="Music sampling settings">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 16v-4" />
+                <path d="M12 8h.01" />
+              </svg>
+            </button>
+            <!-- Music popover: the resolved music sampling (descriptor
+                 defaults ← the session's musicSampling snapshot) — route +
+                 seed/duration + the snapshot's set values. -->
+            <div class="sampling-popover" role="tooltip">
+              <div class="sampling-popover-title">Music · {{ musicRoute }}</div>
+              <table>
+                <tbody>
+                  <tr v-for="row in musicSamplingRows" :key="row.label">
                     <th>{{ row.label }}</th>
                     <td :title="row.title">{{ row.value }}</td>
                   </tr>
@@ -3363,6 +3699,15 @@ function fmtBytes(n: number): string {
       :session-name="sessionsStore.active?.name ?? ''"
       @save="onSaveSampling"
       @close="samplingOpen = false"
+    />
+    <MusicSamplingDialog
+      v-if="musicSamplingOpen"
+      :session-name="sessionsStore.active?.name ?? ''"
+      @save="onSaveMusicSampling"
+      @seed="onMusicSeed"
+      @duration="onMusicDuration"
+      @lora="onMusicLora"
+      @close="musicSamplingOpen = false"
     />
     <LoraDialog
       v-if="loraOpen"

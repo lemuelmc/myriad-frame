@@ -7,7 +7,7 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { SCHEDULER_MODEL_DEFAULT, isValidSeed } from '@shared/types'
+import { SCHEDULER_MODEL_DEFAULT, isValidSeed, normalizeAceStepOverrides } from '@shared/types'
 import type { AdetailerSettings, ChatMessage, LoraApplyMode, Session, SessionControlNet, SessionInputs, SessionIpAdapter, SessionLora } from '@shared/types'
 import { dataRoot } from './data'
 
@@ -347,6 +347,41 @@ export function createSessionsService(): SessionsService {
     if (patch.musicSeed !== undefined) {
       if (isValidSeed(patch.musicSeed)) merged.musicSeed = Math.floor(patch.musicSeed)
       else delete merged.musicSeed
+    }
+    // Music sampling keys (plans/ace-step-sampling-support.md Phase 5):
+    // - musicSampling: null CLEARS; object → normalizeAceStepOverrides (strict
+    //   whitelist — valid values stored as-is, present-but-empty/invalid →
+    //   null, absent keys keep previous; the image sampling pattern).
+    // - musicAudioInput / musicAudioReference: non-empty existing-path string
+    //   stores; empty CLEARS (musicLyrics' clear semantics).
+    // - musicLora: { path } object stores the path VERBATIM (no save-time
+    //   existence check — staleness is handled at resolve time in the audio
+    //   handler); null CLEARS. musicLoraScale: finite number or null.
+    if (patch.musicSampling === null) {
+      delete merged.musicSampling
+    } else if (patch.musicSampling && typeof patch.musicSampling === 'object') {
+      merged.musicSampling = normalizeAceStepOverrides(patch.musicSampling, merged.musicSampling)
+    }
+    if (typeof patch.musicAudioInput === 'string') {
+      const t = patch.musicAudioInput.trim()
+      if (t && existsSync(t)) merged.musicAudioInput = t
+      else delete merged.musicAudioInput
+    }
+    if (typeof patch.musicAudioReference === 'string') {
+      const t = patch.musicAudioReference.trim()
+      if (t && existsSync(t)) merged.musicAudioReference = t
+      else delete merged.musicAudioReference
+    }
+    if (patch.musicLora === null) {
+      delete merged.musicLora
+    } else if (patch.musicLora && typeof patch.musicLora === 'object') {
+      const dst: { path?: string } = {}
+      if (typeof patch.musicLora.path === 'string' && patch.musicLora.path.trim()) dst.path = patch.musicLora.path.trim()
+      merged.musicLora = dst
+    }
+    if (patch.musicLoraScale !== undefined) {
+      if (typeof patch.musicLoraScale === 'number' && Number.isFinite(patch.musicLoraScale)) merged.musicLoraScale = patch.musicLoraScale
+      else delete merged.musicLoraScale
     }
     s.inputs = merged
     write(s)

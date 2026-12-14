@@ -8,7 +8,8 @@
 import { ChildProcess, spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import type { AudioGenerationRequest } from '@shared/types'
+import { ACE_STEP_ROUTE_ELIGIBILITY } from '@shared/types'
+import type { AceStepSamplingValues, AudioGenerationRequest } from '@shared/types'
 import { dataRoot } from './data'
 
 /** data/output — the shared output root (sdcli.ts's outputDir convention). */
@@ -72,26 +73,176 @@ function randomSeed(): number {
 }
 
 /**
+ * audio_task choice name → CLI `--task-route` token (ace_step.md §Common
+ * Options: the CLI route spellings differ from the app-side choice names for
+ * text2music and cover_no_fsq; the rest are identity). UNKNOWN/malformed
+ * values fall back to text2music with a logged warning — a bad --task-route
+ * token fails the whole spawn opaquely, so it must never go out verbatim.
+ * (Same behavior v1 shipped with, which hardcoded text2music.)
+ */
+const ACE_STEP_ROUTE_MAP: Record<string, string> = {
+  text_to_music: 'text2music',
+  cover_no_fsq: 'cover-nofsq'
+}
+const ACE_STEP_ROUTES = ['text2music', 'complete', 'extract', 'cover', 'cover-nofsq', 'repaint', 'lego']
+
+/** Resolve the request's sampling.task choice to a CLI route token. */
+export function aceStepRouteFor(task: string | null | undefined): string {
+  if (typeof task === 'string' && task.trim()) {
+    const mapped = ACE_STEP_ROUTE_MAP[task.trim()] ?? task.trim()
+    if (ACE_STEP_ROUTES.includes(mapped)) return mapped
+    console.warn(`[audiocpp] unknown ACE-Step task route '${task}' — falling back to text2music`)
+  }
+  return 'text2music'
+}
+
+/** True when the route REQUIRES a source audio file (ace_step.md per-route
+ *  tables). `audio_codes` substitution is applied by the caller (Phase 4's
+ *  audioRequired = routeRequiresAudio && !audioCodes). */
+export function routeRequiresAudio(route: string): boolean {
+  return ['complete', 'extract', 'cover', 'cover-nofsq', 'repaint', 'lego'].includes(route)
+}
+
+/** True when optionKey (an ACE_STEP_ROUTE_ELIGIBILITY key) is eligible for
+ *  the resolved route — the shared D3a gating helper (the dialog reads the
+ *  same map, so emission rules and visibility rules can never drift). */
+function eligible(route: string, optionKey: string): boolean {
+  const list = ACE_STEP_ROUTE_ELIGIBILITY[optionKey]
+  if (!list) return true
+  return list === 'all' || list.includes(route)
+}
+
+/**
  * Build the audiocpp_cli argument list. The prompt / lyrics are quoted the
  * same way sdcli.ts's quotePrompt does (the logged command line must be
  * pasteable into a shell).
+ *
+ * Full descriptor→flag emission (plans/ace-step-sampling-support.md Phase 3):
+ * direct flags + `--request-option k=v` + `--session-option ace_step.k=v`,
+ * ALL route-gated via ACE_STEP_ROUTE_ELIGIBILITY and ALL emitted under the
+ * UNIFORM emit-when-set rule (D1b — null/absent ⇒ omit; a set value emits
+ * as-is, even equal to the sampling.json default; NO default-comparison
+ * suppression anywhere, no suppress-list). Route-dependent CLI defaults
+ * (cfg 7.0 extract, shift 3.0) live in the CLI, never in an app lookup (D1c).
  */
 export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
   const quotePrompt = (s: string): string => `"${s.replace(/(["\\$`])/g, '\\$1')}"`
+  const s: AceStepSamplingValues = req.sampling ?? {}
+  const route = aceStepRouteFor(s.task)
   const args: string[] = [
     '--task', 'gen',
     '--family', 'ace_step',
-    '--task-route', 'text2music',
+    '--task-route', route,
     '--model', paths.model,
     '--backend', paths.backend,
     '--text', quotePrompt(req.prompt ?? '')
   ]
+  // emit-when-set helpers (D1b): numbers use != null (never truthiness —
+  // lmTopK 0 / shift 0 / repaintStart 0 are legitimate values), strings
+  // require a non-empty trim.
+  const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+  const str = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
+  const pushFlag = (flag: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
+    if (ok(v)) args.push(flag, render(v))
+  }
+  const pushReq = (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
+    if (ok(v)) args.push('--request-option', `${key}=${quotePrompt(render(v))}`)
+  }
+  const pushSess = (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
+    if (ok(v)) args.push('--session-option', `ace_step.${key}=${quotePrompt(render(v))}`)
+  }
+
   // Optional lyrics (singable words) — emitted only when non-empty.
   const lyrics = req.lyrics?.trim()
   if (lyrics) args.push('--lyrics', quotePrompt(lyrics))
+
+  // ---------- source audio / timbre reference (virtual channel keys) ----------
+  // text2music IGNORES source audio — never emit --audio even if a stale path
+  // is set; other routes emit only when a path is present (the handler's
+  // route validation enforces the requirement before spawn; this is the
+  // emission-side gate).
+  if (route !== 'text2music' && str(req.audioInputPath)) {
+    args.push('--audio', quotePrompt(req.audioInputPath as string))
+  }
+  if (eligible(route, 'audioReference') && str(req.audioReferencePath)) {
+    pushReq('reference_audio', req.audioReferencePath, str, (x) => x as string)
+  }
+
+  // ---------- common diffusion options (all routes) ----------
+  pushFlag('--num-inference-steps', s.steps, num, (x) => String(x))
+  pushFlag('--guidance-scale', s.cfg, num, (x) => String(x))
+  pushReq('sampler_mode', s.sampler, str, (x) => x as string)
+  pushReq('shift', s.shift, num, (x) => String(x))
+  pushReq('negative_prompt', s.negative, str, (x) => x as string)
+
+  // ---------- metadata (text2music / complete) ----------
+  if (eligible(route, 'bpm')) pushReq('bpm', s.bpm, num, (x) => String(x))
+  if (eligible(route, 'keyscale')) pushReq('keyscale', s.keyscale, str, (x) => x as string)
+  if (eligible(route, 'timeSignature')) pushReq('timesignature', s.timeSignature, str, (x) => x as string)
+  if (eligible(route, 'language')) pushFlag('--language', s.language, str, (x) => x as string)
+
+  // ---------- route-specific ----------
+  if (eligible(route, 'trackName')) pushFlag('--track-name', s.trackName, str, (x) => x as string)
+  if (eligible(route, 'completeTrackClasses')) {
+    pushReq('complete_track_classes', s.completeTrackClasses, str, (x) => x as string)
+  }
+  if (eligible(route, 'repaintStart')) pushFlag('--repaint-start', s.repaintStart, num, (x) => String(x))
+  if (eligible(route, 'repaintEnd')) pushFlag('--repaint-end', s.repaintEnd, num, (x) => String(x))
+  if (eligible(route, 'repaintMode')) pushFlag('--repaint-mode', s.repaintMode, str, (x) => x as string)
+  if (eligible(route, 'repaintStrength')) pushFlag('--repaint-strength', s.repaintStrength, num, (x) => String(x))
+  if (eligible(route, 'coverStrength')) pushReq('audio_cover_strength', s.coverStrength, num, (x) => String(x))
+  if (eligible(route, 'coverNoiseStrength')) pushReq('cover_noise_strength', s.coverNoiseStrength, num, (x) => String(x))
+
+  // ---------- planner LM + planner perf (text2music / complete / lego) ----------
+  if (eligible(route, 'lmTemperature')) pushReq('lm_temperature', s.lmTemperature, num, (x) => String(x))
+  if (eligible(route, 'lmGuidanceScale')) pushReq('lm_guidance_scale', s.lmGuidanceScale, num, (x) => String(x))
+  // lmTopK: numeric-zero guard — a resolved 0 is the DISABLED sentinel; only
+  // != null explicit tests decide emission (the normalizer keeps 0 distinct
+  // from null, and emit-when-set emits 0 as-is per D1b).
+  if (eligible(route, 'lmTopK')) pushReq('lm_top_k', s.lmTopK, num, (x) => String(x))
+  if (eligible(route, 'lmTopP')) pushReq('lm_top_p', s.lmTopP, num, (x) => String(x))
+  if (eligible(route, 'lmRepetitionPenalty')) pushReq('lm_repetition_penalty', s.lmRepetitionPenalty, num, (x) => String(x))
+  if (eligible(route, 'audioCodes')) pushReq('audio_codes', s.audioCodes, str, (x) => x as string)
+  if (eligible(route, 'plannerPrefixBucketing') && s.plannerPrefixBucketing != null) {
+    pushSess('planner_prefix_bucketing', s.plannerPrefixBucketing, (x) => x != null, (x) => (x === true ? 'true' : 'false'))
+  }
+  if (eligible(route, 'plannerFusedProjections')) {
+    pushSess('planner_fused_projections', s.plannerFusedProjections, (x) => x != null, (x) => String(x))
+  }
+  if (eligible(route, 'plannerF16Decode')) pushSess('planner_f16_decode', s.plannerF16Decode, (x) => x != null, (x) => String(x))
+  if (eligible(route, 'plannerIndependentCfgPrefill')) {
+    pushSess('planner_independent_cfg_prefill', s.plannerIndependentCfgPrefill, (x) => x != null, (x) => String(x))
+  }
+
+  // ---------- performance / session options (all routes; uniform D1b rule) ----------
+  pushSess('weight_type', s.weightType, str, (x) => x as string)
+  pushSess('dit_attention', s.ditAttention, str, (x) => x as string)
+  pushSess('perf_mode', s.perfMode, str, (x) => x as string)
+  pushSess('planner_weight_type', s.plannerWeightType, str, (x) => x as string)
+  pushSess('text_encoder_weight_type', s.textEncoderWeightType, str, (x) => x as string)
+  pushSess('vae_weight_type', s.vaeWeightType, str, (x) => x as string)
+  pushSess('vae_tile_frames', s.vaeTileFrames, num, (x) => String(x))
+  pushSess('vae_tile_overlap_frames', s.vaeTileOverlapFrames, num, (x) => String(x))
+  if (s.memSaver != null) pushSess('mem_saver', s.memSaver, (x) => x != null, (x) => (x === true ? 'true' : 'false'))
+
+  // ---------- LoRA (music-local single-adapter pick, D6) ----------
+  // The handler resolves the adapter path from session.inputs.musicLora and
+  // OMITS the flag when the saved path no longer exists on disk (stale-path
+  // handling — never hard-fails); it hands the resolved pick over via the
+  // optional `musicLora` / `musicLoraScale` request fields below. Emission
+  // here is plain emit-when-set (lora_scale emits ONLY when a path emitted).
+  const loraPath = req.musicLora
+  const loraScale = req.musicLoraScale
+  if (str(loraPath)) {
+    pushSess('lora', loraPath, str, (x) => x as string)
+    if (num(loraScale)) pushSess('lora_scale', loraScale, num, (x) => String(x))
+  }
+
+  // ---------- duration + seed (top-level request fields, existing v1 rule) ----------
   // Duration in seconds — a positive finite value is honored as-is; anything
   // else (null/undefined/0/negative/non-finite) emits -1, the planner-AUTO
-  // sentinel confirmed in ace_step.md §Text To Music.
+  // sentinel confirmed in ace_step.md §Text To Music. Source-locked routes
+  // ignore it per the CLI's own semantics (Risk #17 — no emission guard).
   const duration =
     typeof req.durationSeconds === 'number' && Number.isFinite(req.durationSeconds) && req.durationSeconds > 0
       ? Math.floor(req.durationSeconds)
@@ -108,6 +259,15 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
     )
   )
   args.push('--out', paths.output)
+
+  // ---------- route-conditional guards (defense-in-depth; the handler
+  // validates first with user-facing messages) ----------
+  if (route === 'repaint' && !(num(s.repaintStart) && num(s.repaintEnd))) {
+    throw new Error('The repaint route requires a repaint window (start + end seconds).')
+  }
+  if (routeRequiresAudio(route) && !str(req.audioInputPath) && !str(s.audioCodes)) {
+    throw new Error(`Route '${route}' requires a source audio file (or supplied audio codes).`)
+  }
   return args
 }
 

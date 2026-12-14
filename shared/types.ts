@@ -1476,6 +1476,26 @@ export interface SessionInputs {
   musicDuration?: number | null
   /** RNG seed for the music route; null/absent ⇒ fresh random per run */
   musicSeed?: number | null
+  /** materialized ACE-Step sampling snapshot (MusicSamplingDialog Save —
+   *  sampling.json defaults ⊕ user edits, route-ineligible keys stripped);
+   *  null clears. Duration/seed are NOT part of it (musicDuration/musicSeed
+   *  above — D1 single storage). */
+  musicSampling?: AceStepSamplingValues | null
+  /** source-audio WAV path (route-dependent `--audio`); non-empty existing
+   *  path stores, empty clears (musicLyrics' clear semantics) */
+  musicAudioInput?: string
+  /** timbre-reference WAV path (`--request-option reference_audio`); same
+   *  clear semantics as musicAudioInput */
+  musicAudioReference?: string
+  /** music-local SINGLE LoRA/LoKr adapter pick — a SafeTensors FILE or a PEFT
+   *  directory path (D6/Risk #5; NOT the image inputs.lora dir shape). Stored
+   *  verbatim WITHOUT a save-time existence check (staleness is handled at
+   *  resolve time in the audio handler — omit the flag + warn, never hard-fail);
+   *  null clears. */
+  musicLora?: { path?: string } | null
+  /** adapter strength multiplier (`ace_step.lora_scale`); emitted ONLY when a
+   *  musicLora path emitted; finite number or null */
+  musicLoraScale?: number | null
   /** per-session ADetailer settings; absent = disabled, null clears */
   adetailer?: AdetailerSettings | null
   /** per-session IP Adapter settings; absent = disabled, null clears */
@@ -1872,6 +1892,364 @@ export interface AudioGenerationRequest {
   modelProvider?: string
   /** the hub.json diffusion entry's `name` (e.g. 'audio_cpp_ace_step1_5_turbo') — pins the EXACT entry */
   diffusionName?: string
+  /** resolved effective ACE-Step sampling payload (plans/ace-step-sampling-support.md D1) —
+   *  the audio handler resolves it through effectiveAceStepSampling() and hands it to
+   *  buildAudioArgs; duration/seed are NOT part of it (top-level fields above, D1). */
+  sampling?: AceStepSamplingValues
+  /** source audio WAV for route-dependent `--audio` (complete-optional / lego-extract-cover-cover-nofsq-repaint-required; text2music never emits it) */
+  audioInputPath?: string
+  /** timbre conditioning WAV → `--request-option reference_audio=<wav>` (every route, independent of source audio) */
+  audioReferencePath?: string
+  /** music-local LoRA adapter path (session.inputs.musicLora.path resolved by the
+   *  handler; OMITTED when the saved path no longer exists on disk — stale-path
+   *  handling never hard-fails); absent ⇒ no ace_step.lora flag (D6) */
+  musicLora?: string
+  /** adapter strength multiplier — emitted ONLY when musicLora emitted */
+  musicLoraScale?: number | null
+}
+
+// ---------- ACE-Step music sampling (plans/ace-step-sampling-support.md Phase 1) ----------
+
+/**
+ * Flat-scalar ACE-Step sampling payload — the MUSIC vocabulary, deliberately a
+ * SEPARATE type from the image `SamplingOverrideValues` (D1: the image machinery
+ * is sd-cli-shaped; music keys are a different vocabulary). Same merge semantics:
+ * absent keys inherit, present keys (incl null) override.
+ *
+ * NOT carried here (single-storage rules):
+ * - duration / seed — top-level `AudioGenerationRequest` fields persisted via the
+ *   existing `musicDuration` / `musicSeed` session inputs (D1).
+ * - LoRA — `SessionInputs.musicLora.path` / `musicLoraScale` ONLY (D6 single
+ *   storage; the audio handler merges them into the resolved payload at emission).
+ *
+ * Emission is UNIFORM emit-when-set (D1b): null/absent ⇒ the flag is omitted;
+ * any set value (even one equal to the sampling.json default) emits as-is.
+ * Route-dependent CLI defaults (`cfg` 7.0 extract, `shift` 3.0 extract) live in
+ * the CLI, never in an app-side lookup (D1c).
+ */
+export interface AceStepSamplingValues {
+  /** task-route name from the audio_task choices (text_to_music / complete / extract / cover / cover_no_fsq / repaint / lego) */
+  task?: string | null
+  /** CFG guidance (--guidance-scale); unset ⇒ the CLI's own route default applies */
+  cfg?: number | null
+  /** diffusion sampler (→ --request-option sampler_mode) */
+  sampler?: string | null
+  /** schedule shift (→ --request-option shift); the SOLE schedule control — the image `scheduler` key has no ACE-Step backing (D3b) */
+  shift?: number | null
+  /** negative prompt (→ --request-option negative_prompt) */
+  negative?: string | null
+  /** BPM metadata (→ --request-option bpm); planner-chosen when unset */
+  bpm?: number | null
+  /** key scale (→ --request-option keyscale); 'none' normalizes to null = omit */
+  keyscale?: string | null
+  /** time signature (→ --request-option timesignature) */
+  timeSignature?: string | null
+  /** vocal language (→ --language <code>); free text */
+  language?: string | null
+  /** track name (→ --track-name; lego/extract instructions) */
+  trackName?: string | null
+  /** track classes for complete (→ --request-option complete_track_classes; plain string = one class) */
+  completeTrackClasses?: string | null
+  /** repaint window start seconds (→ --repaint-start; required on repaint) */
+  repaintStart?: number | null
+  /** repaint window end seconds (→ --repaint-end; required on repaint) */
+  repaintEnd?: number | null
+  /** repaint blending policy (→ --repaint-mode); 'none' ⇒ omit */
+  repaintMode?: string | null
+  /** repaint strength 0..1 (→ --repaint-strength) */
+  repaintStrength?: number | null
+  /** cover strength (→ --request-option audio_cover_strength) */
+  coverStrength?: number | null
+  /** cover noise strength (→ --request-option cover_noise_strength) */
+  coverNoiseStrength?: number | null
+  /** planner LM sampling temperature (→ --request-option lm_temperature) */
+  lmTemperature?: number | null
+  /** planner LM CFG scale (→ --request-option lm_guidance_scale) */
+  lmGuidanceScale?: number | null
+  /** planner LM top-k (→ --request-option lm_top_k); 0 is the DISABLED sentinel — never treat a resolved 0 as "user-set"; numeric-zero guards must test != null explicitly */
+  lmTopK?: number | null
+  /** planner LM top-p (→ --request-option lm_top_p) */
+  lmTopP?: number | null
+  /** planner LM repetition penalty (→ --request-option lm_repetition_penalty) */
+  lmRepetitionPenalty?: number | null
+  /** denoising steps (→ --num-inference-steps); plain field name wins per user decision (the `audio_num_inference_steps` twin is gone, D3b) */
+  steps?: number | null
+  /** ACE semantic code text (→ --request-option audio_codes; skips planner token generation) */
+  audioCodes?: string | null
+  /** shared weight storage type (--session-option ace_step.weight_type) */
+  weightType?: string | null
+  /** DiT attention (--session-option ace_step.dit_attention) */
+  ditAttention?: string | null
+  /** perf preset (--session-option ace_step.perf_mode); cuda_perf presets the planner projection/decode keys true */
+  perfMode?: string | null
+  /** planner LM weight-precision override (→ ace_step.planner_weight_type) */
+  plannerWeightType?: string | null
+  /** text-encoder weight override (→ ace_step.text_encoder_weight_type); 'none' normalizes to null = inherit */
+  textEncoderWeightType?: string | null
+  /** VAE weight override (→ ace_step.vae_weight_type); 'none' normalizes to null = inherit */
+  vaeWeightType?: string | null
+  /** planner CFG prefix bucketing (→ ace_step.planner_prefix_bucketing); normalized boolean — null = unset */
+  plannerPrefixBucketing?: boolean | null
+  /** CUDA packed projections (→ ace_step.planner_fused_projections); 'none'/null ⇒ omit */
+  plannerFusedProjections?: 'none' | 'true' | 'false' | null
+  /** CUDA F16 KV decoding (→ ace_step.planner_f16_decode); 'none'/null ⇒ omit */
+  plannerF16Decode?: 'none' | 'true' | 'false' | null
+  /** independent CFG prefill (→ ace_step.planner_independent_cfg_prefill); 'none'/null ⇒ omit */
+  plannerIndependentCfgPrefill?: 'none' | 'true' | 'false' | null
+  /** VAE tile capacity in latent frames (→ ace_step.vae_tile_frames) */
+  vaeTileFrames?: number | null
+  /** VAE tile overlap per side (→ ace_step.vae_tile_overlap_frames); validated 2*overlap < tileFrames when both set */
+  vaeTileOverlapFrames?: number | null
+  /** VRAM mem saver (→ ace_step.mem_saver); normalized boolean — null = unset, false = faithful no-op emission (D1b) */
+  memSaver?: boolean | null
+}
+
+/**
+ * sampling.json descriptor key → canonical `AceStepSamplingValues` field name
+ * (D1a — the ONE translation table; consumed by the dialog's descriptor reader,
+ * the merge site, and the Save path so no second table can drift).
+ *
+ * EXCLUDED deliberately:
+ * - `positive_prompt` — maps to the composer's prompt → `--text req.prompt`
+ *   (already wired; NO dead `positivePrompt` field).
+ * - `scheduler` — REMOVED from sampling.json; ACE-Step has no scheduler concept
+ *   (D3b/Risk #2). Never add an entry.
+ * - `audio_num_inference_steps` — duplicate twin, already absent (D3b).
+ * - the `audio_input` / `audio_reference` channel descriptors — gated through
+ *   the VIRTUAL keys `audioInput` / `audioReference` in ACE_STEP_ROUTE_ELIGIBILITY,
+ *   which are NOT fields of AceStepSamplingValues (D3a).
+ */
+export const ACE_STEP_SAMPLING_KEY_MAP: Record<string, keyof AceStepSamplingValues> = {
+  audio_task: 'task',
+  steps: 'steps',
+  cfg: 'cfg',
+  sampler: 'sampler',
+  audio_shift: 'shift',
+  negative: 'negative',
+  audio_bpm: 'bpm',
+  audio_key_scale: 'keyscale',
+  audio_time_signature: 'timeSignature',
+  audio_language: 'language',
+  track_name: 'trackName',
+  complete_track_classes: 'completeTrackClasses',
+  audio_repaint_start: 'repaintStart',
+  audio_repaint_end: 'repaintEnd',
+  audio_repaint_mode: 'repaintMode',
+  audio_repaint_strength: 'repaintStrength',
+  audio_cover_strength: 'coverStrength',
+  audio_cover_noise_strength: 'coverNoiseStrength',
+  audio_lm_temperature: 'lmTemperature',
+  audio_lm_guidance_scale: 'lmGuidanceScale',
+  audio_lm_top_k: 'lmTopK',
+  audio_lm_top_p: 'lmTopP',
+  audio_lm_repetition_penalty: 'lmRepetitionPenalty',
+  audio_codes: 'audioCodes',
+  // NOTE: `lora` / `lora_scale` have NO AceStepSamplingValues field — the
+  // music adapter pick lives in SessionInputs.musicLora / musicLoraScale (D6
+  // single storage; the audio handler merges them at emission).
+  weight_type: 'weightType',
+  audio_dit_attention: 'ditAttention',
+  audio_perf_mode: 'perfMode',
+  planner_weight_type: 'plannerWeightType',
+  text_encoder_weight_type: 'textEncoderWeightType',
+  vae_weight_type: 'vaeWeightType',
+  planner_prefix_bucketing: 'plannerPrefixBucketing',
+  planner_fused_projections: 'plannerFusedProjections',
+  planner_f16_decode: 'plannerF16Decode',
+  planner_independent_cfg_prefill: 'plannerIndependentCfgPrefill',
+  audio_vae_tile_frames: 'vaeTileFrames',
+  audio_vae_tile_overlap_frames: 'vaeTileOverlapFrames',
+  audio_mem_saver: 'memSaver'
+}
+
+/**
+ * Route-eligibility map (D3a — the ONE source of truth for BOTH the dialog's
+ * row visibility and buildAudioArgs' emission gating; derived from the plan's
+ * mapping-table Routes column). Keys are `AceStepSamplingValues` FIELD names
+ * plus the two VIRTUAL channel keys `audioInput` / `audioReference` (NOT
+ * values-type fields — they live on the request/session as
+ * audioInputPath/audioReferencePath / musicAudioInput/musicAudioReference).
+ * `'all'` = every route; anything else enumerates the eligible task-route
+ * names (CLI spellings: text2music / complete / extract / cover / cover-nofsq /
+ * repaint / lego).
+ */
+export const ACE_STEP_ROUTE_ELIGIBILITY: Record<string, string[] | 'all'> = {
+  // --- common / all routes ---
+  steps: 'all',
+  cfg: 'all',
+  sampler: 'all',
+  shift: 'all',
+  negative: 'all',
+  weightType: 'all',
+  ditAttention: 'all',
+  perfMode: 'all',
+  plannerWeightType: 'all',
+  textEncoderWeightType: 'all',
+  vaeWeightType: 'all',
+  vaeTileFrames: 'all',
+  vaeTileOverlapFrames: 'all',
+  memSaver: 'all',
+  audioInput: 'all',
+  audioReference: 'all',
+  // --- metadata (planner-using routes) ---
+  bpm: ['text2music', 'complete'],
+  keyscale: ['text2music', 'complete'],
+  timeSignature: ['text2music', 'complete'],
+  language: ['text2music', 'complete'],
+  // --- route-specific ---
+  trackName: ['lego', 'extract'],
+  completeTrackClasses: ['complete'],
+  repaintStart: ['repaint'],
+  repaintEnd: ['repaint'],
+  repaintMode: ['repaint'],
+  repaintStrength: ['repaint'],
+  coverStrength: ['cover', 'cover-nofsq'],
+  coverNoiseStrength: ['cover', 'cover-nofsq'],
+  // --- planner LM + planner perf (text2music / complete / lego) ---
+  lmTemperature: ['text2music', 'complete', 'lego'],
+  lmGuidanceScale: ['text2music', 'complete', 'lego'],
+  lmTopK: ['text2music', 'complete', 'lego'],
+  lmTopP: ['text2music', 'complete', 'lego'],
+  lmRepetitionPenalty: ['text2music', 'complete', 'lego'],
+  audioCodes: ['text2music', 'complete', 'lego'],
+  plannerPrefixBucketing: ['text2music', 'complete', 'lego'],
+  plannerFusedProjections: ['text2music', 'complete', 'lego'],
+  plannerF16Decode: ['text2music', 'complete', 'lego'],
+  plannerIndependentCfgPrefill: ['text2music', 'complete', 'lego']
+}
+
+/**
+ * All-null ACE-Step fallback ("auto = let the CLI decide") — the completion
+ * base for the effectiveAceStepSampling() merge chain (mirrors FALLBACK_SAMPLING's
+ * role; D1b keeps it all-null so unset never emits). Non-null descriptor defaults
+ * (cfg 1.0, weight_type "native", …) surface in the DIALOG from sampling.json,
+ * not from this fallback.
+ */
+export const ACE_STEP_FALLBACK: AceStepSamplingValues = {
+  task: null,
+  cfg: null,
+  sampler: null,
+  shift: null,
+  negative: null,
+  bpm: null,
+  keyscale: null,
+  timeSignature: null,
+  language: null,
+  trackName: null,
+  completeTrackClasses: null,
+  repaintStart: null,
+  repaintEnd: null,
+  repaintMode: null,
+  repaintStrength: null,
+  coverStrength: null,
+  coverNoiseStrength: null,
+  lmTemperature: null,
+  lmGuidanceScale: null,
+  lmTopK: null,
+  lmTopP: null,
+  lmRepetitionPenalty: null,
+  steps: null,
+  audioCodes: null,
+  weightType: null,
+  ditAttention: null,
+  perfMode: null,
+  plannerWeightType: null,
+  textEncoderWeightType: null,
+  vaeWeightType: null,
+  plannerPrefixBucketing: null,
+  plannerFusedProjections: null,
+  plannerF16Decode: null,
+  plannerIndependentCfgPrefill: null,
+  vaeTileFrames: null,
+  vaeTileOverlapFrames: null,
+  memSaver: null
+}
+
+/** Normalize a raw ACE-Step value to a boolean | null: accepts the boolean
+ *  form AND the string choices "true"/"false" (sampling.json mixes both —
+ *  mem_saver's default is boolean false while its choices are strings;
+ *  prefix_bucketing's default is boolean true). '' / null / invalid ⇒ null. */
+function normalizeAceStepBool(v: unknown): boolean | null {
+  if (typeof v === 'boolean') return v
+  if (v === 'true') return true
+  if (v === 'false') return false
+  return null
+}
+
+/** Normalize a raw value to a finite number | null (ANY finite number, incl 0
+ *  — the numeric-zero guard tests != null explicitly, never truthiness). */
+function normalizeAceStepNum(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null
+}
+
+/** Normalize a raw value to a trimmed non-empty string | null ('' / null /
+ *  invalid ⇒ null). */
+function normalizeAceStepStr(v: unknown): string | null {
+  if (typeof v === 'string' && v.trim()) return v.trim()
+  return null
+}
+
+/** Normalize a "none | true | false" string choice to 'true' | 'false' | null
+ *  ('none' = inherit/unset ⇒ null, D1b's uniform null-omission rule). */
+function normalizeAceStepTri(v: unknown): 'true' | 'false' | null {
+  if (v === 'true' || v === true) return 'true'
+  if (v === 'false' || v === false) return 'false'
+  return null
+}
+
+/**
+ * Normalize a raw ACE-Step sampling payload (whitelist pattern, mirroring the
+ * image `sampling` whitelist in sessions.setInputs): valid values stored as-is,
+ * present-but-empty/invalid → null ("auto"), absent keys keep the previous
+ * value so partial patches merge. `task` keeps its raw string (the route
+ * selector's vocabulary — the emission site maps it to the CLI token).
+ * Returns a FRESH PLAIN object (structured-clone safe — never persist a
+ * reactive Proxy directly; Phase 5).
+ */
+export function normalizeAceStepOverrides(
+  patch: Partial<AceStepSamplingValues> | null | undefined,
+  prev?: AceStepSamplingValues | null
+): AceStepSamplingValues {
+  const out: AceStepSamplingValues = { ...(prev ?? {}) }
+  const p = patch ?? {}
+  const set = <K extends keyof AceStepSamplingValues>(key: K, v: AceStepSamplingValues[K] | null): void => {
+    ;(out as Record<string, unknown>)[key] = v
+  }
+  // task: keep the raw choice string; absent keeps previous.
+  if (p.task !== undefined) set('task', normalizeAceStepStr(p.task))
+  // numbers (any finite, incl 0):
+  for (const key of ['cfg', 'shift', 'bpm', 'repaintStart', 'repaintEnd', 'repaintStrength', 'coverStrength', 'coverNoiseStrength', 'lmTemperature', 'lmGuidanceScale', 'lmTopK', 'lmTopP', 'lmRepetitionPenalty', 'steps', 'vaeTileFrames', 'vaeTileOverlapFrames'] as const) {
+    if (p[key] !== undefined) set(key, normalizeAceStepNum(p[key]))
+  }
+  // strings:
+  for (const key of ['negative', 'keyscale', 'timeSignature', 'language', 'trackName', 'completeTrackClasses', 'repaintMode', 'sampler', 'weightType', 'ditAttention', 'perfMode', 'plannerWeightType', 'audioCodes'] as const) {
+    if (p[key] !== undefined) set(key, normalizeAceStepStr(p[key]))
+  }
+  // 'none' ⇒ null normalizations (inherit/unset semantics):
+  if (p.textEncoderWeightType !== undefined) {
+    const s = normalizeAceStepStr(p.textEncoderWeightType)
+    set('textEncoderWeightType', s && s !== 'none' ? s : null)
+  }
+  if (p.vaeWeightType !== undefined) {
+    const s = normalizeAceStepStr(p.vaeWeightType)
+    set('vaeWeightType', s && s !== 'none' ? s : null)
+  }
+  if (p.keyscale !== undefined) {
+    const s = normalizeAceStepStr(p.keyscale)
+    set('keyscale', s && s !== 'none' ? s : null)
+  }
+  if (p.repaintMode !== undefined) {
+    const s = normalizeAceStepStr(p.repaintMode)
+    set('repaintMode', s && s !== 'none' ? s : null)
+  }
+  // booleans (accept boolean + "true"/"false" strings):
+  if (p.memSaver !== undefined) set('memSaver', normalizeAceStepBool(p.memSaver))
+  if (p.plannerPrefixBucketing !== undefined) set('plannerPrefixBucketing', normalizeAceStepBool(p.plannerPrefixBucketing))
+  // tri-state planner projection/decode keys ('none' ⇒ null):
+  if (p.plannerFusedProjections !== undefined) set('plannerFusedProjections', normalizeAceStepTri(p.plannerFusedProjections))
+  if (p.plannerF16Decode !== undefined) set('plannerF16Decode', normalizeAceStepTri(p.plannerF16Decode))
+  if (p.plannerIndependentCfgPrefill !== undefined) set('plannerIndependentCfgPrefill', normalizeAceStepTri(p.plannerIndependentCfgPrefill))
+  return out
 }
 
 /** Result of `audio:generate` — the generated .wav under data/output/<sessionId>/. */

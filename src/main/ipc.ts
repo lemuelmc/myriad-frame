@@ -84,9 +84,12 @@ import { defaultModelInstalled, enhancePrompt, stopActiveEnhance } from './servi
 import { ensureLlmRuntime, llmStatus } from './services/llm-runtime'
 import { audioStatus, ensureAudioRuntime, findAudioCliBinary } from './services/audio-runtime'
 import {
+  aceStepRouteFor,
   audioBackendFor,
+  buildAudioArgs,
   createAudioCppService,
   newMusicOutputPath,
+  routeRequiresAudio,
   type RunningAudioGen
 } from './services/audiocpp'
 import { isStreamableAudio, isStreamableVideo, mediaUrlFor } from './services/media'
@@ -107,13 +110,16 @@ import {
   setRuntimeProgressBroadcaster
 } from './services/downloads'
 import {
+  ACE_STEP_FALLBACK,
+  ACE_STEP_SAMPLING_KEY_MAP,
   COMPANION_USE_AS_DEFAULTS,
   FALLBACK_SAMPLING,
   SCHEDULER_MODEL_DEFAULT,
   applySamplingOverrides,
-  isValidSeed
+  isValidSeed,
+  normalizeAceStepOverrides
 } from '@shared/types'
-import type { DownloadsListResult } from '@shared/types'
+import type { AceStepSamplingValues, DownloadsListResult } from '@shared/types'
 
 const hub = createHubService()
 const models = createModelsService()
@@ -262,6 +268,49 @@ async function purgeStalePaint(req: GenerationRequest): Promise<never> {
   })
   throw new Error(
     'The painted image no longer exists — the stale reference has been purged. Please re-apply the paint and execute the generation again.'
+  )
+}
+
+/**
+ * Resolve the EFFECTIVE ACE-Step music sampling for a request (plans/
+ * ace-step-sampling-support.md Phase 4): shallow-merge
+ * ACE_STEP_FALLBACK ← the sampling.json entry ← the request's `req.sampling`
+ * (request winning) — TWO tiers only: settings-level music overrides are OUT
+ * OF SCOPE (Risk #11; the image pipeline's settings tier does not apply).
+ * Mirrors effectiveSampling()'s merge shape minus the settings layer.
+ */
+function effectiveAceStepSampling(
+  diffusionType: string,
+  cfg: AllConfigs,
+  reqSampling?: AceStepSamplingValues | null
+): AceStepSamplingValues {
+  // The music descriptors are untyped JSON passthrough (mode: 'music_gen' is
+  // outside the image SamplingDefaults union) — route through unknown for the
+  // descriptor-record cast. The sampling.json descriptor key is 'ace_step_1_5'
+  // (the hub family NAME); callers pass the catalog family constant
+  // 'ace_step1_5' (no underscore) — accept BOTH spellings so the descriptor
+  // tier is never silently empty.
+  const entry = (
+    ((cfg.sampling[diffusionType] ?? cfg.sampling.ace_step_1_5 ?? {}) as unknown) as Record<string, { default?: unknown } | undefined>
+  )
+  // Descriptor key → canonical field (ACE_STEP_SAMPLING_KEY_MAP — the ONE
+  // translation table, D1a). Keys WITHOUT a map entry (positive_prompt, the
+  // lora/lora_scale channel descriptors) never reach the values payload;
+  // unknown JSON keys are ignored everywhere (D3b migration story).
+  const fromDescriptor: AceStepSamplingValues = {}
+  for (const [jsonKey, field] of Object.entries(ACE_STEP_SAMPLING_KEY_MAP)) {
+    if (!Object.prototype.hasOwnProperty.call(entry, jsonKey)) continue
+    const desc = entry[jsonKey] as { default?: unknown } | undefined
+    if (desc && 'default' in desc) {
+      ;(fromDescriptor as Record<string, unknown>)[field] = desc.default
+    }
+  }
+  // Normalize the merged result (valid as-is / empty→null / 'none'→null /
+  // string-bools→boolean) — the raw JSON defaults may carry string "true"/
+  // "false" choices and "none" sentinels the emission site must not see.
+  return normalizeAceStepOverrides(
+    { ...fromDescriptor, ...(reqSampling ?? {}) },
+    ACE_STEP_FALLBACK
   )
 }
 
@@ -2767,10 +2816,72 @@ export function registerIpc(): void {
       musicInputs.musicDuration = req.durationSeconds
     }
     if (typeof req.seed === 'number' && isValidSeed(req.seed)) musicInputs.musicSeed = req.seed
+    // Persist the new music composer keys (Phase 4/5): the materialized
+    // sampling snapshot (normalized — plain object, structured-clone safe),
+    // the audio channel paths, and the music-local LoRA pick.
+    if (req.sampling !== undefined) musicInputs.musicSampling = req.sampling === null ? null : normalizeAceStepOverrides(req.sampling)
+    if (typeof req.audioInputPath === 'string') {
+      if (req.audioInputPath.trim()) musicInputs.musicAudioInput = req.audioInputPath
+      else delete musicInputs.musicAudioInput
+    }
+    if (typeof req.audioReferencePath === 'string') {
+      if (req.audioReferencePath.trim()) musicInputs.musicAudioReference = req.audioReferencePath
+      else delete musicInputs.musicAudioReference
+    }
     try {
       sessions.setInputs(req.sessionId, musicInputs)
     } catch (err) {
       log.warn(`[audio] persisting music inputs for session ${req.sessionId} failed: ${(err as Error)?.message ?? err}`)
+    }
+    // Resolve the EFFECTIVE music sampling (fallback ← sampling.json ← request)
+    // and the route the emission will use — validation below keys on it.
+    // (The family constant is declared just below for the pathFor chain;
+    //  inline the literal here to avoid a use-before-declaration.)
+    const cfg = loadAllConfigs()
+    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling)
+    const route = aceStepRouteFor(sampling.task)
+    // Resolve the audio channel paths (existence-checked; the composer only
+    // sends existing paths, but a stale path must not spawn an opaque CLI fail).
+    const audioInputPath =
+      typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
+        ? req.audioInputPath.trim()
+        : undefined
+    const audioReferencePath =
+      typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
+        ? req.audioReferencePath.trim()
+        : undefined
+    // Route validation (D3 — user-facing error templates from the plan):
+    // audio_codes SATISFIES the source-input requirement on any audio-requiring
+    // route (ace_step.md line 3 — the lego codes-without-audio case is live,
+    // Risk #16).
+    const hasCodes = typeof sampling.audioCodes === 'string' && sampling.audioCodes.trim() !== ''
+    if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
+      throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
+    }
+    if (route === 'repaint' && (sampling.repaintStart == null || sampling.repaintEnd == null)) {
+      throw new Error('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.')
+    }
+    if (sampling.vaeTileFrames != null && sampling.vaeTileOverlapFrames != null && 2 * sampling.vaeTileOverlapFrames >= sampling.vaeTileFrames) {
+      throw new Error(
+        `VAE tile overlap (${sampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${sampling.vaeTileFrames}).`
+      )
+    }
+    // Resolve the music-local LoRA adapter (D6/Risk #5): a single SafeTensors
+    // FILE or PEFT DIRECTORY path from session.inputs.musicLora. A stale path
+    // (no longer on disk) OMITS the flag + warns — never hard-fails; the
+    // whitelist stores paths verbatim (staleness is a resolve-time concern).
+    let musicLoraPath: string | undefined
+    const savedLora = session?.inputs?.musicLora?.path
+    if (typeof savedLora === 'string' && savedLora.trim()) {
+      if (existsSync(savedLora.trim())) musicLoraPath = savedLora.trim()
+      else {
+        log.warn(`[audio] saved music LoRA path no longer exists, omitting ace_step.lora: ${savedLora}`)
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) {
+            win.webContents.send('audio:notice', `Music LoRA adapter no longer exists — the flag was omitted: ${savedLora}`)
+          }
+        }
+      }
     }
     // The family constant for the pathFor resolution below.
     const FAMILY = 'ace_step1_5'
@@ -2835,7 +2946,19 @@ export function registerIpc(): void {
     }
     sessions.addMessage(req.sessionId, assistantMsg)
 
-    const gen = audiocpp.generate(binary, req, {
+    // Hand the RESOLVED payload to the spawn: the effective sampling snapshot,
+    // the existence-checked audio paths, and the music LoRA pick (omitted when
+    // stale). The renderer's raw req fields are overridden wholesale — the
+    // resolved values are authoritative for emission.
+    const resolvedReq: AudioGenerationRequest = {
+      ...req,
+      sampling,
+      audioInputPath,
+      audioReferencePath,
+      musicLora: musicLoraPath,
+      musicLoraScale: session?.inputs?.musicLoraScale ?? null
+    }
+    const gen = audiocpp.generate(binary, resolvedReq, {
       model: modelPath,
       backend: audioBackendFor(getInitState().platform?.audioRuntimeKey),
       output: outputPath
@@ -2886,6 +3009,68 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('audio:isRunning', (_e, sessionId: string): boolean => activeAudioGens.has(sessionId))
+
+  /** audio:preview (plans/ace-step-sampling-support.md Phase 7) — the music
+   *  counterpart of gen:preview: produces the SAME flag set as audio:generate
+   *  without spawning audiocpp_cli (gated in the renderer by application.json
+   *  debug.preview). Mirrors audio:generate's resolution up to buildAudioArgs:
+   *  effective sampling ← sampling.json ← request, existence-checked audio
+   *  paths, the music-local LoRA pick (stale ⇒ omitted), the resolved GGUF and
+   *  the audio backend. Route validation runs first so the preview surfaces
+   *  the same errors a real send would. */
+  ipcMain.handle('audio:preview', async (_e, req: AudioGenerationRequest): Promise<{ binary: string; args: string[]; command: string }> => {
+    const cfg = loadAllConfigs()
+    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling)
+    const route = aceStepRouteFor(sampling.task)
+    const audioInputPath =
+      typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
+        ? req.audioInputPath.trim()
+        : undefined
+    const audioReferencePath =
+      typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
+        ? req.audioReferencePath.trim()
+        : undefined
+    const hasCodes = typeof sampling.audioCodes === 'string' && sampling.audioCodes.trim() !== ''
+    if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
+      throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
+    }
+    if (route === 'repaint' && (sampling.repaintStart == null || sampling.repaintEnd == null)) {
+      throw new Error('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.')
+    }
+    if (sampling.vaeTileFrames != null && sampling.vaeTileOverlapFrames != null && 2 * sampling.vaeTileOverlapFrames >= sampling.vaeTileFrames) {
+      throw new Error(
+        `VAE tile overlap (${sampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${sampling.vaeTileFrames}).`
+      )
+    }
+    const session = sessions.get(req.sessionId)
+    let musicLoraPath: string | undefined
+    const savedLora = session?.inputs?.musicLora?.path
+    if (typeof savedLora === 'string' && savedLora.trim() && existsSync(savedLora.trim())) musicLoraPath = savedLora.trim()
+    const modelPath = models.pathFor(
+      'diffusion',
+      req.model,
+      req.modelProvider,
+      'ace_step1_5',
+      expectUrlFor('diffusion', 'ace_step1_5', req.modelProvider, req.model)
+    )
+    const binary = findAudioCliBinary()
+    if (!binary) throw new Error('Audio runtime is not installed.')
+    const resolvedReq: AudioGenerationRequest = {
+      ...req,
+      sampling,
+      audioInputPath,
+      audioReferencePath,
+      musicLora: musicLoraPath,
+      musicLoraScale: session?.inputs?.musicLoraScale ?? null
+    }
+    const args = buildAudioArgs(resolvedReq, {
+      model: modelPath,
+      backend: audioBackendFor(getInitState().platform?.audioRuntimeKey),
+      output: newMusicOutputPath(req.sessionId)
+    })
+    const quoteArg = (a: string): string => /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+    return { binary, args, command: [binary, ...args.map(quoteArg)].join(' ') }
+  })
 
   // ---------- logs ----------
   /** Serve at most the last 1 MB of latest.log (Settings â†’ Logs). */

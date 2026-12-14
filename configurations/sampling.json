@@ -1149,16 +1149,127 @@
       "vsr_temporal_chunk_size": {"show": false, "default": null},
       "positive_prompt": {"show": true, "required": true}
     },
-    "ace_step1_5": {
+    "ace_step_1_5": {
       "mode": "music_gen",
       "diffusion_behavior": "standalone",
+      "lora": {"show": true, "accepts": ["any_directory", "any_file"]},
+      "lora_scale": {"show": true, "default": null},
       "audio_input": {"show": true, "max": 1, "accepts": ["*.wav"]},
-      "steps": {"show": true, "default": 20},
-      "cfg": {"show": true, "default": 4.5},
-      "scheduler": {"show": true, "default": null},
+      "audio_reference": {"show": true, "max": 1, "accepts": ["*.wav"]},
+      "steps": {"show": true, "default": null},
+      "cfg": {"show": true, "default": 1.0},
+      "sampler": {"show": true, "default": "euler", "choices": [
+        {"name": "euler", "label": "Euler"},
+        {"name": "heun", "label": "Heun"}
+      ]},
       "negative": {"show": true, "default": null},
-      "allow_painting": {"show": true},
-      "positive_prompt": {"show": true, "required": true}
+      "positive_prompt": {"show": true, "required": false},
+      "audio_bpm": {"show": true, "default": null},
+      "audio_key_scale": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None (Auto)"},
+        {"name": "c", "label": "C"},
+        {"name": "c_sharp", "label": "C# / Db"},
+        {"name": "d", "label": "D"},
+        {"name": "d_sharp", "label": "D# / Eb"},
+        {"name": "e", "label": "E"},
+        {"name": "f", "label": "F"},
+        {"name": "f_sharp", "label": "F# / Gb"},
+        {"name": "g", "label": "G"},
+        {"name": "g_sharp", "label": "G# / Ab"},
+        {"name": "a", "label": "A"},
+        {"name": "a_sharp", "label": "A# / Bb"},
+        {"name": "b", "label": "B"}
+      ]},
+      "audio_time_signature": {"show": true, "default": null},
+      "audio_language": {"show": true, "default": null},
+      "audio_task": {"show": true, "default": "text_to_music", "choices": [
+        {"name": "text_to_music", "label": "Text to music"},
+        {"name": "complete", "label": "Continue/Complete"},
+        {"name": "extract", "label": "Extract"},
+        {"name": "cover", "label": "Cover"},
+        {"name": "cover_no_fsq", "label": "Cover (No FSQ)"},
+        {"name": "repaint", "label": "Repaint"},
+        {"name": "lego", "label": "Lego"}
+      ]},
+      "complete_track_classes": {"show": true, "default": null},
+      "track_name": {"show": true, "default": null},
+      "audio_shift": {"show": true, "default": null},
+      "audio_repaint_start": {"show": true, "default": null},
+      "audio_repaint_end": {"show": true, "default": null},
+      "audio_repaint_mode": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "balanced", "label": "Balanced"},
+        {"name": "conservative", "label": "Conservative"},
+        {"name": "aggressive", "label": "Aggressive"}
+      ]},
+      "audio_repaint_strength": {"show": true, "default": null},
+      "audio_cover_strength": {"show": true, "default": null},
+      "audio_cover_noise_strength": {"show": true, "default": null},
+      "audio_lm_temperature": {"show": true, "default": null},
+      "audio_lm_guidance_scale": {"show": true, "default": null},
+      "audio_lm_top_k": {"show": true, "default": null},
+      "audio_lm_top_p": {"show": true, "default": null},
+      "audio_lm_repetition_penalty": {"show": true, "default": null},
+      "audio_codes": {"show": true, "default": null},
+      "weight_type": {"show": true, "default": "native", "choices": [
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]},
+      "audio_dit_attention": {"show": true, "default": "auto", "choices": [
+        {"name": "auto", "label": "Auto"},
+        {"name": "eager", "label": "Eager"},
+        {"name": "flash", "label": "Flash"}
+      ]},
+      "audio_perf_mode": {"show": true, "default": "off", "choices": [
+        {"name": "off", "label": "Off"},
+        {"name": "cuda_perf", "label": "CUDA"}
+      ]},
+      "audio_vae_tile_frames": {"show": true, "default": null},
+      "audio_vae_tile_overlap_frames": {"show": true, "default": null},
+      "audio_mem_saver": {"show": true, "default": false, "choices": [
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "planner_weight_type": {"show": true, "default": "native", "choices": [
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]},
+      "planner_prefix_bucketing": {"show": true, "default": true},
+      "planner_fused_projections": {"show": true, "default": "none", "choices":[
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "planner_f16_decode": {"show": true, "default": "none", "choices":[
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "planner_independent_cfg_prefill": {"show": true, "default": "none", "choices":[
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "text_encoder_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]},
+      "vae_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]}
     }
   }
 }

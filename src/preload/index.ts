@@ -282,6 +282,21 @@ const api = {
     ipcRenderer.invoke('audio:generate', req),
   /** Kill the in-flight audio generation for the session (Send→Stop pattern). */
   audioStop: (sessionId: string): Promise<void> => ipcRenderer.invoke('audio:stop', sessionId),
+  /**
+   * Pushed when the audio handler drops a non-fatal music option (e.g. a stale
+   * musicLora path — the flag is omitted, generation continues). The renderer
+   * toasts with the line (plans/ace-step-sampling-support.md Phase 4).
+   */
+  onAudioNotice: (cb: (message: string) => void): void => {
+    ipcRenderer.on('audio:notice', (_e, message: string) => cb(message))
+  },
+  /**
+   * Music counterpart of genPreview (plans/ace-step-sampling-support.md
+   * Phase 7): returns the binary + full argument list + pasteable command line
+   * audio:generate WOULD spawn, without spawning (debug.preview-gated).
+   */
+  audioPreview: (req: AudioGenerationRequest): Promise<{ binary: string; args: string[]; command: string }> =>
+    ipcRenderer.invoke('audio:preview', req),
   /** Whether an audio generation is currently running for the session. */
   audioIsRunning: (sessionId: string): Promise<boolean> => ipcRenderer.invoke('audio:isRunning', sessionId),
 

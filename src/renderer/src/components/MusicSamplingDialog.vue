@@ -1,0 +1,617 @@
+<!--
+ * Myriad Frame — Electron + Vue 3 desktop front-end for sd-cli (stable-diffusion.cpp).
+ * Author: Lemuel Raganas
+ * License: Apache License 2.0 — permissive; allows use, modification, and distribution
+ * (commercial or private) provided the license notice and copyright are preserved.
+-->
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import {
+  ACE_STEP_FALLBACK,
+  ACE_STEP_ROUTE_ELIGIBILITY,
+  ACE_STEP_SAMPLING_KEY_MAP,
+  SEED_MAX,
+  isValidSeed,
+  normalizeAceStepOverrides
+} from '@shared/types'
+import type { AceStepSamplingValues } from '@shared/types'
+import { useAppStore } from '../stores/app'
+import { useSessionsStore } from '../stores/sessions'
+
+/**
+ * Music sampling dialog (plans/ace-step-sampling-support.md Phase 6) — the
+ * music counterpart of SessionSamplingDialog, descriptor-driven off the
+ * `ace_step_1_5` sampling.json entry + the shared ACE_STEP_ROUTE_ELIGIBILITY /
+ * ACE_STEP_SAMPLING_KEY_MAP tables. Route-conditional rows are HIDDEN (not
+ * disabled) per the route-eligibility map; Save writes a MATERIALIZED snapshot
+ * (sampling.json defaults ⊕ user edits, route-ineligible keys stripped,
+ * normalized) into session.inputs.musicSampling. Duration and seed write
+ * DIRECTLY to musicDuration / musicSeed and are never folded into the
+ * snapshot (D1/D7).
+ */
+const props = defineProps<{ sessionName: string }>()
+const emit = defineEmits<{
+  save: [snapshot: AceStepSamplingValues | null]
+  /** direct-writes for the composer-owned fields (D1/D7 single storage) */
+  seed: [seed: number | null]
+  duration: [duration: number | null]
+  /** music-local LoRA pick (D6 — musicLora.path + musicLoraScale single storage) */
+  lora: [pick: { path: string; scale: number | null }]
+  close: []
+}>()
+
+const appStore = useAppStore()
+const sessionsStore = useSessionsStore()
+
+// The sampling.json descriptor key for the ACE-Step music family is
+// 'ace_step_1_5' (the hub model_families NAME); the catalog/session family
+// constant is 'ace_step1_5' (no underscore) — both spellings exist app-side,
+// so the entry lookup accepts either (see the entry computed below).
+const FAMILY = 'ace_step_1_5'
+const FAMILY_ALT = 'ace_step1_5'
+
+/** Descriptor entries for ace_step_1_5 (untyped JSON passthrough). Falls back
+ *  to the literal 'ace_step1_5' key when the active sampling config uses the
+ *  hub family's 'ace_step_1_5' spelling — both spellings exist app-side
+ *  (sampling.json descriptor key vs hub model_families name). */
+const entry = computed<Record<string, Record<string, any>> | null>(() => {
+  const cfg = appStore.configs?.sampling as unknown as Record<string, Record<string, any>> | undefined
+  return cfg?.[FAMILY] ?? cfg?.[FAMILY_ALT] ?? null
+})
+
+/** Descriptor row visibility: `show` gates the row (the image dialog's
+ *  convention). A missing descriptor ⇒ hidden. */
+const show = (jsonKey: string): boolean => entry.value?.[jsonKey]?.show ?? false
+
+/** Route-eligibility for a FIELD key (the shared D3a table — the SAME map
+ *  buildAudioArgs gates emission with, so visibility and emission can never
+ *  drift). Virtual channel keys are NOT fields; rows never gate on them. */
+function fieldEligible(field: string, route: string): boolean {
+  const list = ACE_STEP_ROUTE_ELIGIBILITY[field]
+  if (!list) return false
+  return list === 'all' || list.includes(route)
+}
+
+// ---------- route ----------
+const route = ref('text2music')
+const taskChoices = computed(() => entry.value?.audio_task?.choices ?? [])
+
+/** Map a task CHOICE name to the CLI route spelling (mirrors the main-side
+ *  aceStepRouteFor map — text_to_music→text2music, cover_no_fsq→cover-nofsq). */
+function routeFor(task: string | null | undefined): string {
+  if (typeof task === 'string' && task.trim()) {
+    const t = task.trim()
+    if (t === 'text_to_music') return 'text2music'
+    if (t === 'cover_no_fsq') return 'cover-nofsq'
+    return t
+  }
+  return 'text2music'
+}
+
+// ---------- draft ----------
+const draft = reactive<AceStepSamplingValues>({ ...ACE_STEP_FALLBACK })
+const showAdvanced = ref(false)
+
+// Seed row (writes DIRECTLY to musicSeed — never into the snapshot).
+const seedMode = ref<'random' | 'fixed'>('random')
+let lastFixed: number | null = null
+function randomSeed(): number {
+  return Math.floor(Math.random() * 0x80000000)
+}
+watch(seedMode, (mode, prevMode) => {
+  if (mode === 'fixed') {
+    draftSeed = lastFixed ?? randomSeed()
+  } else {
+    if (prevMode === 'fixed' && isValidSeed(draftSeed)) lastFixed = draftSeed
+    draftSeed = null
+  }
+})
+/** Local mirror of the seed input (the composer's musicSeed ref is NOT the
+ *  dialog's working copy — Save/emit syncs it). */
+let draftSeed: number | null = null
+const seedInput = computed<number | null>({
+  get: () => draftSeed,
+  set: (v) => {
+    draftSeed = v
+  }
+})
+
+// Duration row (text2music ONLY — D7; writes DIRECTLY to musicDuration).
+const durationInput = ref<number | null>(null)
+const durationVisible = computed(() => routeFor(draft.task) === 'text2music')
+
+// LoRA (music-local single-adapter pick, D6 — NOT the image inputs.lora dir).
+const loraPath = ref('')
+const loraScale = ref<number | null>(null)
+
+/** Choices for a descriptor key (dropdown rows). */
+function choices(jsonKey: string): { name: string; label: string }[] {
+  return entry.value?.[jsonKey]?.choices ?? []
+}
+
+/** Row visibility for a mapped FIELD key: descriptor `show` AND route-eligible
+ *  (ineligible rows are HIDDEN so the dialog never shows a control the route
+ *  ignores — D3). */
+function rowVisible(jsonKey: string, field: string): boolean {
+  return show(jsonKey) && fieldEligible(field, routeFor(draft.task))
+}
+
+/** show() with a permissive default: when the descriptor entry is MISSING
+ *  entirely (config override / cache drift), rows still render so the dialog
+ *  never silently collapses to an empty shell. A present descriptor still
+ *  gates on its own `show` flag. */
+const showOr = (jsonKey: string, fallback: boolean): boolean => (entry.value ? show(jsonKey) : fallback)
+
+// ---------- pickers (existing preload pickers — no new IPC) ----------
+async function pickLoraFile(): Promise<void> {
+  const picked = await window.api.pickMedia([
+    { name: 'Safetensors adapters', extensions: ['safetensors'] }
+  ])
+  if (picked.length) loraPath.value = picked[0]
+}
+async function pickLoraDir(): Promise<void> {
+  const picked = await window.api.pickDirectory()
+  if (picked) loraPath.value = picked
+}
+function clearLora(): void {
+  loraPath.value = ''
+}
+
+// ---------- save ----------
+function save(): void {
+  // Materialized snapshot: the draft was seeded from the merged descriptor
+  // (sampling.json defaults ⊕ the session's previous snapshot) and carries the
+  // user's edits on top — every Save re-grounds the session in the CURRENT
+  // sampling.json. Route-ineligible keys are STRIPPED (a route switch must not
+  // carry stale values for hidden rows) — derived from the SAME eligibility
+  // map the rows read; the virtual audioInput/audioReference channel keys are
+  // SKIPPED (not snapshot fields; the composer chips persist independently).
+  const r = routeFor(draft.task)
+  const snapshot: AceStepSamplingValues = { ...draft, task: draft.task ?? 'text_to_music' }
+  for (const [field, list] of Object.entries(ACE_STEP_ROUTE_ELIGIBILITY)) {
+    if (field === 'audioInput' || field === 'audioReference') continue
+    const ok = list === 'all' || list.includes(r)
+    if (!ok) delete (snapshot as Record<string, unknown>)[field]
+  }
+  const normalized = normalizeAceStepOverrides(snapshot, ACE_STEP_FALLBACK)
+  // Seed / duration write DIRECTLY to their own inputs (D1/D7 — never into
+  // the snapshot); the LoRA pick persists as musicLora / musicLoraScale
+  // (single-storage, D6 — never inside the snapshot either).
+  emit('seed', seedMode.value === 'fixed' && isValidSeed(seedInput.value) ? Math.min(Math.floor(seedInput.value as number), SEED_MAX) : null)
+  emit('duration', durationVisible.value && typeof durationInput.value === 'number' && durationInput.value > 0 ? Math.floor(durationInput.value) : null)
+  emit('lora', { path: loraPath.value.trim(), scale: loraScale.value })
+  emit('save', normalized)
+}
+
+function reset(): void {
+  emit('save', null)
+}
+
+function onKeydown(e: KeyboardEvent): void {
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('close')
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onKeydown, true)
+  await nextTick()
+  const e = entry.value
+  if (!e) return
+  const saved = sessionsStore.active?.inputs?.musicSampling
+  // Seed the draft from the merged descriptor defaults (sampling.json) ⊕ the
+  // saved snapshot — the re-grounding pattern: an app update that changes the
+  // defaults is picked up on the next Save.
+  for (const [jsonKey, field] of Object.entries(ACE_STEP_SAMPLING_KEY_MAP)) {
+    const desc = e[jsonKey] as { default?: unknown } | undefined
+    if (!desc || !('default' in desc)) continue
+    const raw = saved && Object.prototype.hasOwnProperty.call(saved, field) ? (saved as Record<string, unknown>)[field] : desc.default
+    ;(draft as Record<string, unknown>)[field] = raw ?? null
+  }
+  if (!draft.task) draft.task = 'text_to_music'
+  // Seed row: the composer's persisted musicSeed (random when absent/invalid).
+  const storedSeed = sessionsStore.active?.inputs?.musicSeed
+  if (isValidSeed(storedSeed)) {
+    draftSeed = storedSeed
+    lastFixed = storedSeed
+    seedMode.value = 'fixed'
+  } else {
+    draftSeed = null
+    seedMode.value = 'random'
+  }
+  // Duration row (text2music only): the composer's persisted musicDuration.
+  const storedDur = sessionsStore.active?.inputs?.musicDuration
+  durationInput.value = typeof storedDur === 'number' && storedDur > 0 ? storedDur : null
+  // LoRA row: the music-local adapter pick (D6).
+  loraPath.value = sessionsStore.active?.inputs?.musicLora?.path ?? ''
+  loraScale.value = typeof sessionsStore.active?.inputs?.musicLoraScale === 'number' ? sessionsStore.active!.inputs!.musicLoraScale as number : null
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown, true)
+})
+</script>
+
+<template>
+  <div class="dialog-backdrop" @click.self="emit('close')">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="Music sampling">
+      <header class="dialog-header">
+        <h2>Music sampling</h2>
+        <span class="muted faint">{{ props.sessionName }}</span>
+        <button class="icon close" title="Close" aria-label="Close" @click="emit('close')">×</button>
+      </header>
+
+      <div class="dialog-body">
+        <p class="faint">ACE-Step sampling for this session — Reset to clear. Route-conditional rows appear per the selected route.</p>
+
+        <!-- Route selector (audio_task choices) — top row; drives every
+             conditional row via ACE_STEP_ROUTE_ELIGIBILITY. -->
+        <label v-if="showOr('audio_task', true)" class="kv-row">
+          <span>Route</span>
+          <select v-model="draft.task">
+            <option v-for="c in taskChoices" :key="c.name" :value="c.name">{{ c.label }}</option>
+          </select>
+        </label>
+
+        <!-- ===== Common (all routes) ===== -->
+        <label v-if="rowVisible('steps', 'steps') || !entry" class="kv-row">
+          <span>Inference steps</span>
+          <input v-model.number="draft.steps" type="number" min="1" max="64" placeholder="(CLI default)" />
+        </label>
+        <label v-if="rowVisible('cfg', 'cfg') || !entry" class="kv-row">
+          <span>CFG scale</span>
+          <input v-model.number="draft.cfg" type="number" step="0.1" min="0" placeholder="(route default)" />
+        </label>
+        <label v-if="rowVisible('sampler', 'sampler') || !entry" class="kv-row">
+          <span>Sampler</span>
+          <select v-model="draft.sampler">
+            <option value="">(CLI default)</option>
+            <option v-for="c in choices('sampler')" :key="c.name" :value="c.name">{{ c.label }}</option>
+          </select>
+        </label>
+        <label v-if="rowVisible('audio_shift', 'shift') || !entry" class="kv-row">
+          <span>Schedule shift</span>
+          <input v-model.number="draft.shift" type="number" step="0.1" min="0" placeholder="(route default)" />
+        </label>
+        <label v-if="rowVisible('negative', 'negative') || !entry" class="kv-row">
+          <span>Negative prompt</span>
+          <input v-model="draft.negative" type="text" placeholder="(CLI default)" />
+        </label>
+
+        <!-- Seed (all routes) — writes DIRECTLY to musicSeed (D1); never
+             folded into the snapshot. -->
+        <label v-if="show('steps') || !entry" class="kv-row">
+          <span>Seed</span>
+          <input v-model.number="seedInput" type="number" min="0" :max="SEED_MAX" step="1" :disabled="seedMode === 'random'" placeholder="(random)" />
+          <select v-model="seedMode" class="seed-mode">
+            <option value="random">random</option>
+            <option value="fixed">fixed</option>
+          </select>
+          <button v-if="seedMode === 'fixed'" class="dice" title="New random seed" aria-label="New random seed" @click.prevent="seedInput = randomSeed()">🎲</button>
+        </label>
+
+        <!-- Duration (text2music ONLY — D7) — writes DIRECTLY to musicDuration. -->
+        <label v-if="durationVisible" class="kv-row">
+          <span>Duration (s)</span>
+          <input v-model.number="durationInput" type="number" min="1" step="1" placeholder="(auto)" />
+        </label>
+
+        <!-- ===== Metadata (text2music / complete) ===== -->
+        <label v-if="rowVisible('audio_bpm', 'bpm') || !entry" class="kv-row">
+          <span>BPM</span>
+          <input v-model.number="draft.bpm" type="number" min="1" max="400" step="1" placeholder="(auto)" />
+        </label>
+        <label v-if="rowVisible('audio_key_scale', 'keyscale') || !entry" class="kv-row">
+          <span>Key scale</span>
+          <select v-model="draft.keyscale">
+            <option value="">(auto)</option>
+            <option v-for="c in choices('audio_key_scale')" :key="c.name" :value="c.name">{{ c.label }}</option>
+          </select>
+        </label>
+        <label v-if="rowVisible('audio_time_signature', 'timeSignature') || !entry" class="kv-row">
+          <span>Time signature</span>
+          <input v-model="draft.timeSignature" type="text" placeholder="(auto)" />
+        </label>
+        <label v-if="rowVisible('audio_language', 'language') || !entry" class="kv-row">
+          <span>Language</span>
+          <input v-model="draft.language" type="text" placeholder="(e.g. en)" />
+        </label>
+
+        <!-- ===== Route-specific ===== -->
+        <label v-if="rowVisible('track_name', 'trackName')" class="kv-row">
+          <span>Track name</span>
+          <input v-model="draft.trackName" type="text" placeholder="(none)" />
+        </label>
+        <label v-if="rowVisible('complete_track_classes', 'completeTrackClasses')" class="kv-row">
+          <span>Track classes</span>
+          <input v-model="draft.completeTrackClasses" type="text" placeholder="(e.g. vocals or a JSON array)" />
+        </label>
+        <label v-if="rowVisible('audio_repaint_start', 'repaintStart')" class="kv-row">
+          <span>Repaint start (s)</span>
+          <input v-model.number="draft.repaintStart" type="number" min="0" step="0.1" />
+        </label>
+        <label v-if="rowVisible('audio_repaint_end', 'repaintEnd')" class="kv-row">
+          <span>Repaint end (s)</span>
+          <input v-model.number="draft.repaintEnd" type="number" min="0" step="0.1" />
+        </label>
+        <label v-if="rowVisible('audio_repaint_mode', 'repaintMode')" class="kv-row">
+          <span>Repaint mode</span>
+          <select v-model="draft.repaintMode">
+            <option value="">(none)</option>
+            <option v-for="c in choices('audio_repaint_mode')" :key="c.name" :value="c.name">{{ c.label }}</option>
+          </select>
+        </label>
+        <label v-if="rowVisible('audio_repaint_strength', 'repaintStrength')" class="kv-row">
+          <span>Repaint strength</span>
+          <input v-model.number="draft.repaintStrength" type="number" step="0.05" min="0" max="1" placeholder="(0.5)" />
+        </label>
+        <label v-if="rowVisible('audio_cover_strength', 'coverStrength')" class="kv-row">
+          <span>Cover strength</span>
+          <input v-model.number="draft.coverStrength" type="number" step="0.05" min="0" placeholder="(1.0)" />
+        </label>
+        <label v-if="rowVisible('audio_cover_noise_strength', 'coverNoiseStrength')" class="kv-row">
+          <span>Cover noise</span>
+          <input v-model.number="draft.coverNoiseStrength" type="number" step="0.05" min="0" placeholder="(0.0)" />
+        </label>
+
+        <!-- ===== Advanced (collapsible) ===== -->
+        <button class="advanced-toggle" type="button" @click="showAdvanced = !showAdvanced">
+          {{ showAdvanced ? '▾' : '▸' }} Advanced
+        </button>
+        <div v-if="showAdvanced" class="advanced">
+          <!-- Planner LM (text2music / complete / lego) -->
+          <label v-if="rowVisible('audio_lm_temperature', 'lmTemperature')" class="kv-row">
+            <span>LM temperature</span>
+            <input v-model.number="draft.lmTemperature" type="number" step="0.05" min="0" placeholder="(0.85)" />
+          </label>
+          <label v-if="rowVisible('audio_lm_guidance_scale', 'lmGuidanceScale')" class="kv-row">
+            <span>LM guidance</span>
+            <input v-model.number="draft.lmGuidanceScale" type="number" step="0.1" min="0" placeholder="(2.0)" />
+          </label>
+          <label v-if="rowVisible('audio_lm_top_k', 'lmTopK')" class="kv-row">
+            <span>LM top-k</span>
+            <input v-model.number="draft.lmTopK" type="number" step="1" min="0" placeholder="(0 = disabled)" />
+          </label>
+          <label v-if="rowVisible('audio_lm_top_p', 'lmTopP')" class="kv-row">
+            <span>LM top-p</span>
+            <input v-model.number="draft.lmTopP" type="number" step="0.05" min="0" max="1" placeholder="(0.9)" />
+          </label>
+          <label v-if="rowVisible('audio_lm_repetition_penalty', 'lmRepetitionPenalty')" class="kv-row">
+            <span>LM repetition penalty</span>
+            <input v-model.number="draft.lmRepetitionPenalty" type="number" step="0.05" min="0" placeholder="(1.0)" />
+          </label>
+          <label v-if="rowVisible('audio_codes', 'audioCodes')" class="kv-row">
+            <span>Audio codes</span>
+            <textarea v-model="draft.audioCodes" rows="2" placeholder="(ACE semantic code text — skips planner token generation)"></textarea>
+          </label>
+
+          <!-- Performance (all routes) -->
+          <label v-if="rowVisible('weight_type', 'weightType')" class="kv-row">
+            <span>Weight type</span>
+            <select v-model="draft.weightType">
+              <option value="">(native)</option>
+              <option v-for="c in choices('weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('audio_dit_attention', 'ditAttention')" class="kv-row">
+            <span>DiT attention</span>
+            <select v-model="draft.ditAttention">
+              <option value="">(auto)</option>
+              <option v-for="c in choices('audio_dit_attention')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('audio_perf_mode', 'perfMode')" class="kv-row">
+            <span>Perf mode</span>
+            <select v-model="draft.perfMode">
+              <option value="">(off)</option>
+              <option v-for="c in choices('audio_perf_mode')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="rowVisible('audio_perf_mode', 'perfMode')" class="faint">CUDA perf mode presets the planner projection/decode keys below to true; explicit values override.</p>
+          <label v-if="rowVisible('planner_weight_type', 'plannerWeightType')" class="kv-row">
+            <span>Planner weight type</span>
+            <select v-model="draft.plannerWeightType">
+              <option value="">(inherit)</option>
+              <option v-for="c in choices('planner_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('text_encoder_weight_type', 'textEncoderWeightType')" class="kv-row">
+            <span>Text encoder weight type</span>
+            <select v-model="draft.textEncoderWeightType">
+              <option value="">(inherit)</option>
+              <option v-for="c in choices('text_encoder_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('vae_weight_type', 'vaeWeightType')" class="kv-row">
+            <span>VAE weight type</span>
+            <select v-model="draft.vaeWeightType">
+              <option value="">(inherit)</option>
+              <option v-for="c in choices('vae_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('audio_vae_tile_frames', 'vaeTileFrames')" class="kv-row">
+            <span>VAE tile frames</span>
+            <input v-model.number="draft.vaeTileFrames" type="number" min="1" step="1" placeholder="(policy)" />
+          </label>
+          <label v-if="rowVisible('audio_vae_tile_overlap_frames', 'vaeTileOverlapFrames')" class="kv-row">
+            <span>VAE tile overlap</span>
+            <input v-model.number="draft.vaeTileOverlapFrames" type="number" min="0" step="1" placeholder="(policy)" />
+          </label>
+          <p class="faint">Tile overlap must be less than half the tile capacity (2 × overlap < tile frames).</p>
+          <label v-if="rowVisible('audio_mem_saver', 'memSaver')" class="kv-row">
+            <span>Mem saver</span>
+            <select v-model="draft.memSaver">
+              <option :value="null">(unset)</option>
+              <option :value="false">False</option>
+              <option :value="true">True</option>
+            </select>
+          </label>
+
+          <!-- Planner perf keys (text2music / complete / lego) -->
+          <label v-if="rowVisible('planner_prefix_bucketing', 'plannerPrefixBucketing')" class="kv-row">
+            <span>Prefix bucketing</span>
+            <select v-model="draft.plannerPrefixBucketing">
+              <option :value="null">(unset)</option>
+              <option :value="true">True</option>
+              <option :value="false">False</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('planner_fused_projections', 'plannerFusedProjections')" class="kv-row">
+            <span>Fused projections</span>
+            <select v-model="draft.plannerFusedProjections">
+              <option v-for="c in choices('planner_fused_projections')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('planner_f16_decode', 'plannerF16Decode')" class="kv-row">
+            <span>F16 decode</span>
+            <select v-model="draft.plannerF16Decode">
+              <option v-for="c in choices('planner_f16_decode')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="rowVisible('planner_independent_cfg_prefill', 'plannerIndependentCfgPrefill')" class="kv-row">
+            <span>Independent CFG prefill</span>
+            <select v-model="draft.plannerIndependentCfgPrefill">
+              <option v-for="c in choices('planner_independent_cfg_prefill')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+
+          <!-- LoRA (music-local single-adapter pick, D6) — a SafeTensors FILE
+               or a PEFT DIRECTORY; NOT the image inputs.lora dir shape. -->
+          <label v-if="show('lora')" class="kv-row">
+            <span>LoRA adapter</span>
+            <input :value="loraPath" type="text" placeholder="(none)" readonly />
+            <button class="pick" title="Pick a SafeTensors file" @click="pickLoraFile">File…</button>
+            <button class="pick" title="Pick a PEFT directory" @click="pickLoraDir">Dir…</button>
+            <button v-if="loraPath" class="pick" title="Clear" @click="clearLora">×</button>
+          </label>
+          <p v-if="show('lora')" class="faint">LoRA: one adapter (SafeTensors file or PEFT directory). Adapter changes require a new session.</p>
+          <label v-if="show('lora_scale')" class="kv-row">
+            <span>LoRA scale</span>
+            <input v-model.number="loraScale" type="number" step="0.05" min="0" placeholder="(1.0)" />
+          </label>
+        </div>
+      </div>
+
+      <footer class="dialog-footer">
+        <button @click="reset()">Reset</button>
+        <button @click="emit('close')">Cancel</button>
+        <button class="primary" @click="save()">Save</button>
+      </footer>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1500;
+}
+.dialog {
+  width: min(560px, 92vw);
+  max-height: min(80vh, 720px);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dialog-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.dialog-header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.dialog-header .muted {
+  margin-left: auto;
+}
+.dialog-header .close {
+  margin-left: auto;
+}
+.dialog-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 16px 16px;
+  gap: 10px;
+  overflow-y: auto;
+}
+.kv-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.kv-row > span {
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.kv-row input,
+.kv-row select,
+.kv-row textarea {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  color: var(--text);
+  font-size: 13px;
+}
+.kv-row .seed-mode {
+  flex: 0 0 auto;
+  width: 96px;
+}
+.kv-row .dice,
+.kv-row .pick {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  font-size: 14px;
+  line-height: 1;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+.advanced-toggle {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 4px 0;
+}
+.advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 0 0 8px;
+  border-left: 2px solid var(--border);
+}
+.faint {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.dialog-footer {
+  display: flex;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+</style>
