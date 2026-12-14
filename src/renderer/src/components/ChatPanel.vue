@@ -299,11 +299,22 @@ function flushPendingInputs(): void {
     if (patch.diffusionType !== undefined) effective.diffusionType = patch.diffusionType
     if (patch.diffusionName !== undefined) effective.diffusionName = patch.diffusionName
     if (patch.resolution !== undefined) effective.resolution = patch.resolution
+    // Music composer fields (Phase 7d) — the no-op check must cover these too:
+    // a seed/duration/lyrics-only patch carries NO model change, so without
+    // these arms the `changed` test below would drop the flush and the store
+    // would never see the write (the composer ↔ Music sampling dialog seed
+    // sync depends on this persist landing).
+    if (patch.musicLyrics !== undefined) effective.musicLyrics = patch.musicLyrics
+    if (patch.musicDuration !== undefined) effective.musicDuration = patch.musicDuration
+    if (patch.musicSeed !== undefined) effective.musicSeed = patch.musicSeed
     const changed =
       (effective.model ?? undefined) !== (saved.model ?? undefined) ||
       (effective.family ?? undefined) !== (saved.family ?? undefined) ||
       (effective.diffusionType ?? undefined) !== (saved.diffusionType ?? undefined) ||
-      !sameResolution(effective.resolution, saved.resolution)
+      !sameResolution(effective.resolution, saved.resolution) ||
+      (effective.musicLyrics ?? undefined) !== (saved.musicLyrics ?? undefined) ||
+      (effective.musicDuration ?? undefined) !== (saved.musicDuration ?? undefined) ||
+      (effective.musicSeed ?? undefined) !== (saved.musicSeed ?? undefined)
     if (!changed) continue
     sessionsStore.setInputs(id, patch).catch((err) => {
       console.warn(`[sessions] persisting inputs for session ${id} failed:`, (err as Error)?.message ?? err)
@@ -1529,6 +1540,10 @@ watch(
       musicSeed.value = null
       musicSeedRandom.value = true
     }
+    // Keep the seed echo guard aligned with the restored session so the
+    // session-input watcher below does not treat the restore as a dialog
+    // echo (and vice versa).
+    lastHandledSeed = inputs?.musicSeed
     // Music sampling keys (Phase 6) — restored on EVERY branch like the music
     // fields above: the dialog snapshot + the single-valued audio channels.
     musicSampling.value = inputs?.musicSampling ?? null
@@ -2414,13 +2429,63 @@ async function onSaveMusicSampling(snapshot: AceStepSamplingValues | null): Prom
   musicSamplingOpen.value = false
 }
 /** The dialog's direct-writes (D1/D7 single storage): seed / duration / LoRA
- *  persist through their own inputs — never inside the snapshot. */
+ *  persist through their own inputs — never inside the snapshot.
+ *
+ *  Seed is the ONE exception to "dialog-only writes": the composer's seed row
+ *  and the Music sampling dialog's seed row are LIVE-synced through this
+ *  shared storage — a write from the dialog lands on session.inputs.musicSeed,
+ *  which the composer's seed watcher mirrors back into musicSeed /
+ *  musicSeedRandom (and vice versa). */
 function onMusicSeed(seed: number | null): void {
   const id = sessionsStore.activeId
   if (!id) return
-  musicSeed.value = isValidSeed(seed) ? seed : null
-  musicSeedRandom.value = !isValidSeed(seed)
+  const fixed = isValidSeed(seed)
+  // Skip the ref writes when the composer already shows this seed (the
+  // dialog's live mirror emitted it a moment ago) — a redundant write would
+  // re-trigger the session-input watcher below and echo straight back into
+  // the dialog's input box.
+  if (!fixed || musicSeed.value !== seed || !musicSeedRandom.value) {
+    musicSeed.value = fixed ? seed : null
+    musicSeedRandom.value = !fixed
+  }
+  // Mark this value as handled BEFORE the debounced persist flushes, so the
+  // session-input watcher below treats the resulting write as an echo of the
+  // composer's own state and skips it (otherwise the watcher would rewrite
+  // the refs and re-fire the dialog's sync watch).
+  lastHandledSeed = seed
   persistInputs(id, { musicSeed: seed })
+}
+// Composer → dialog sync: the composer's seed row (input / mode dropdown /
+// reroll dice) and the Music sampling dialog's seed row share ONE storage —
+// session.inputs.musicSeed (valid integer = fixed, absent = random) — and
+// watch each other through the store, so a change in either place lands in
+// the other without a dialog Save. The echo guard skips the store write-back
+// that onMusicSeed itself schedules through the debounced persistInputs;
+// without it, the watcher would rewrite the refs and echo straight back
+// into the dialog's input box.
+let lastHandledSeed: number | null | undefined
+watch(
+  () => sessionsStore.active?.inputs?.musicSeed,
+  (stored) => {
+    if (stored === lastHandledSeed) return
+    lastHandledSeed = stored
+    if (isValidSeed(stored)) {
+      musicSeed.value = stored
+      musicSeedRandom.value = false
+    } else {
+      musicSeed.value = null
+      musicSeedRandom.value = true
+    }
+  }
+)
+/** Composer-side seed writes (input @change / mode dropdown / reroll dice):
+ *  mark the value as handled BEFORE the debounced persist flushes so the
+ *  watcher above treats the store write-back as an echo of the composer's
+ *  own state — otherwise it would rewrite the refs and re-fire the dialog's
+ *  sync watch with the same value. */
+function setComposerSeed(seed: number | null): void {
+  lastHandledSeed = seed
+  persistInputs(sessionsStore.activeId, { musicSeed: seed })
 }
 function onMusicDuration(duration: number | null): void {
   const id = sessionsStore.activeId
@@ -3104,12 +3169,12 @@ function fmtBytes(n: number): string {
                 @change="persistInputs(sessionsStore.activeId, { musicDuration: musicDuration && musicDuration > 0 ? musicDuration : null })"
               />
             </label>
-            <label class="music-opt" title="Seed — random picks a fresh one every run; fixed pins it">
+            <label class="music-opt" title="Seed — random picks a fresh one every run; fixed pins it. Live-synced with the Music sampling dialog's seed row (shared session.inputs.musicSeed storage).">
               <span class="music-opt-label">Seed</span>
               <select
                 v-model="musicSeedRandom"
                 :disabled="busy"
-                @change="persistInputs(sessionsStore.activeId, { musicSeed: musicSeedRandom ? null : musicSeed })"
+                @change="setComposerSeed(musicSeedRandom ? null : musicSeed)"
               >
                 <option :value="true">random</option>
                 <option :value="false">fixed</option>
@@ -3122,7 +3187,7 @@ function fmtBytes(n: number): string {
                 step="1"
                 placeholder="0"
                 :disabled="busy"
-                @change="persistInputs(sessionsStore.activeId, { musicSeed: musicSeed })"
+                @change="setComposerSeed(musicSeed)"
               />
               <button
                 v-if="!musicSeedRandom"
@@ -3130,7 +3195,7 @@ function fmtBytes(n: number): string {
                 title="Reroll seed"
                 aria-label="Reroll seed"
                 :disabled="busy"
-                @click="musicSeed = Math.floor(Math.random() * 0x80000000); persistInputs(sessionsStore.activeId, { musicSeed: musicSeed })"
+                @click="musicSeed = Math.floor(Math.random() * 0x80000000); setComposerSeed(musicSeed)"
               >
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                   <rect x="3" y="3" width="18" height="18" rx="3" />

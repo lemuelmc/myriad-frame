@@ -92,29 +92,97 @@ function routeFor(task: string | null | undefined): string {
 const draft = reactive<AceStepSamplingValues>({ ...ACE_STEP_FALLBACK })
 const showAdvanced = ref(false)
 
-// Seed row (writes DIRECTLY to musicSeed — never into the snapshot).
+// Seed row — LIVE-synced with the composer's seed controls (both views share
+// the single persisted session.inputs.musicSeed storage: valid integer =
+// fixed, absent/null = random). The refs mirror that state, so a change made
+// in EITHER place shows up in the other the moment it happens; emits only
+// write the shared value (never a divergent copy).
 const seedMode = ref<'random' | 'fixed'>('random')
+const seedInput = ref<number | null>(null)
 let lastFixed: number | null = null
+let syncing = false
+/** Last seed value emitted toward the composer (echo guard — the composer's
+ *  setInputs write-back must not re-sync the dialog with its own echo). */
+let lastEmittedSeed: number | null | undefined
 function randomSeed(): number {
   return Math.floor(Math.random() * 0x80000000)
 }
-watch(seedMode, (mode, prevMode) => {
-  if (mode === 'fixed') {
-    draftSeed = lastFixed ?? randomSeed()
+/** Push the persisted seed state into the dialog's mirror refs. Guarded by
+ *  `syncing` so the programmatic writes never re-trigger the seedMode /
+ *  seedInput watchers (which would clobber the synced values or emit an
+ *  echo back at the composer). */
+function syncSeed(): void {
+  const stored = sessionsStore.active?.inputs?.musicSeed
+  syncing = true
+  if (isValidSeed(stored)) {
+    seedInput.value = stored
+    seedMode.value = 'fixed'
+    lastFixed = stored
   } else {
-    if (prevMode === 'fixed' && isValidSeed(draftSeed)) lastFixed = draftSeed
-    draftSeed = null
+    seedInput.value = null
+    seedMode.value = 'random'
+  }
+  syncing = false
+  lastEmittedSeed = stored
+}
+/** Emit the current dialog state toward the composer (shared storage write),
+ *  recording it in the echo guard so the store write-back watcher skips it.
+ *  Invalid intermediate input values are ignored (Save's clamp/normalize
+ *  stays authoritative); the composer's persistInputs debounce coalesces
+ *  the writes. */
+function emitSeed(value: number | null): void {
+  if (!isValidSeed(value)) return
+  lastEmittedSeed = value
+  emit('seed', value)
+}
+watch(seedMode, (mode, prevMode) => {
+  if (syncing) return
+  if (mode === 'fixed') {
+    // Restoring the remembered value matters: a fixed → random → fixed
+    // round-trip must NOT mint a fresh seed. Only a first-time switch with
+    // nothing remembered generates one (rerollable via the dice button or
+    // editable in the input).
+    seedInput.value = lastFixed ?? randomSeed()
+    emitSeed(seedInput.value)
+  } else {
+    if (prevMode === 'fixed' && isValidSeed(seedInput.value)) lastFixed = seedInput.value
+    seedInput.value = null
+    // Switching to random clears the persisted seed (shared storage:
+    // absent = random) — emit null directly; onMusicSeed(null) mirrors it.
+    lastEmittedSeed = null
+    emit('seed', null)
   }
 })
-/** Local mirror of the seed input (the composer's musicSeed ref is NOT the
- *  dialog's working copy — Save/emit syncs it). */
-let draftSeed: number | null = null
-const seedInput = computed<number | null>({
-  get: () => draftSeed,
-  set: (v) => {
-    draftSeed = v
+watch(
+  seedInput,
+  (v) => {
+    if (syncing) return
+    // Live mirror of the numeric input into the shared persisted value, so
+    // the composer's fixed-seed field updates while the dialog is open.
+    // Emit only in fixed mode (random keeps the persisted value absent).
+    // The composer's onMusicSeed mirror skips ref writes when its own refs
+    // already show this value, so no echo loop forms.
+    if (seedMode.value === 'fixed' && isValidSeed(v)) emitSeed(v)
   }
-})
+)
+// Re-sync whenever the session's persisted seed changes from OUTSIDE this
+// dialog (the composer's seed row / reroll dice) — the two views stay in
+// lockstep without waiting for a Save. The echo guard skips the write-back
+// of our own emits (which already updated the refs).
+watch(
+  () => sessionsStore.active?.inputs?.musicSeed,
+  (stored) => {
+    if (syncing) return
+    if (stored === lastEmittedSeed) return
+    syncSeed()
+  }
+)
+watch(
+  () => sessionsStore.activeId,
+  () => {
+    syncSeed()
+  }
+)
 
 // Duration row (text2music ONLY — D7; writes DIRECTLY to musicDuration).
 const durationInput = ref<number | null>(null)
@@ -176,8 +244,12 @@ function save(): void {
   const normalized = normalizeAceStepOverrides(snapshot, ACE_STEP_FALLBACK)
   // Seed / duration write DIRECTLY to their own inputs (D1/D7 — never into
   // the snapshot); the LoRA pick persists as musicLora / musicLoraScale
-  // (single-storage, D6 — never inside the snapshot either).
-  emit('seed', seedMode.value === 'fixed' && isValidSeed(seedInput.value) ? Math.min(Math.floor(seedInput.value as number), SEED_MAX) : null)
+  // (single-storage, D6 — never inside the snapshot either). The seed is
+  // already live-synced (emitSeed mirrors every valid edit); Save re-emits
+  // the CLAMPED value so out-of-range input is normalized on the way out.
+  if (seedMode.value === 'fixed' && isValidSeed(seedInput.value)) {
+    emitSeed(Math.min(Math.floor(seedInput.value as number), SEED_MAX))
+  }
   emit('duration', durationVisible.value && typeof durationInput.value === 'number' && durationInput.value > 0 ? Math.floor(durationInput.value) : null)
   emit('lora', { path: loraPath.value.trim(), scale: loraScale.value })
   emit('save', normalized)
@@ -211,16 +283,9 @@ onMounted(async () => {
     ;(draft as Record<string, unknown>)[field] = raw ?? null
   }
   if (!draft.task) draft.task = 'text_to_music'
-  // Seed row: the composer's persisted musicSeed (random when absent/invalid).
-  const storedSeed = sessionsStore.active?.inputs?.musicSeed
-  if (isValidSeed(storedSeed)) {
-    draftSeed = storedSeed
-    lastFixed = storedSeed
-    seedMode.value = 'fixed'
-  } else {
-    draftSeed = null
-    seedMode.value = 'random'
-  }
+  // Seed row: live-synced with the composer's seed controls (single shared
+  // storage — session.inputs.musicSeed).
+  syncSeed()
   // Duration row (text2music only): the composer's persisted musicDuration.
   const storedDur = sessionsStore.active?.inputs?.musicDuration
   durationInput.value = typeof storedDur === 'number' && storedDur > 0 ? storedDur : null
