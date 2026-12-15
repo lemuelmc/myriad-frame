@@ -134,7 +134,8 @@
     {"name": "elix3r", "label": "elix3r"},
     {"name": "pixart_alpha", "label": "PixArt-alpha"},
     {"name": "audio_cpp", "label": "audio-cpp"},
-    {"name": "ace_music", "label": "ACE-MUSIC"}
+    {"name": "ace_music", "label": "ACE-MUSIC"},
+    {"name": "serveurperso", "label": "Serveurperso"}
   ],
   "repo": {
     "gated": [
@@ -1864,6 +1865,27 @@
         "family": "ace_step_1_5",
         "url": "https://huggingface.co/audio-cpp/audio.cpp-gguf",
         "path": "/ACE-Step1.5-GGUF/base",
+        "requires": {
+          "vae": {"from": "ace_step_1_5"},
+          "encoder": {"from": "acestep_5hz_lm_4b"},
+          "embedding": {"from": "qwen3_embedding_0_6b"}
+        }
+      },
+      {
+        "provider": "serveurperso",
+        "name": "serveurperso_ace_step_1_5",
+        "label": "Serveurperso/ACE-STEP1.5",
+        "description": "ACE-Step 1.5 GGUF quantization collection",
+        "inference_type": "text_to_music",
+        "quant_type": "gguf",
+        "family": "ace_step_1_5",
+        "url": "https://huggingface.co/Serveurperso/ACE-Step-1.5-GGUF",
+        "path": "/",
+        "exclude_filter": [
+          {"pattern": "Qwen3-Embedding", "constraint": "startswith", "case_sensitive": false},
+          {"pattern": "5Hz-lm", "constraint": "contains", "case_sensitive": false},
+          {"pattern": "vae", "constraint": "contains", "case_sensitive": false}
+        ],
         "requires": {
           "vae": {"from": "ace_step_1_5"},
           "encoder": {"from": "acestep_5hz_lm_4b"},

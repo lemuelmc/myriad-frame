@@ -7,7 +7,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { CatalogEntry, CompanionKind, HubCatalog, ModelType } from '@shared/types'
+import type { CatalogEntry, CompanionKind, HubCatalog, HubExcludeFilterRule, ModelType } from '@shared/types'
 import { COMPANION_USE_AS_DEFAULTS } from '@shared/types'
 import { loadApplicationConfig, loadHubConfig } from './config'
 import { headSize } from './download'
@@ -97,6 +97,70 @@ function requiresFrom(d: {
 function quantFromName(name: string): string | undefined {
   const m = name.match(/(Q\d+[_A-Z0-9]*|FP8|FP16|BF16|F16|Q8_0|Q4_0|Q5_0|Q5_1|Q6_K|Q8_K|Q4_K_M|Q4_K_S|Q5_K_M|Q5_K_S|Q6_K|Q8_K|F16|BF16|FP16)/i)
   return m ? m[1] : undefined
+}
+
+/** The closed set of exclude_filter constraint values (hub.json). */
+const EXCLUDE_CONSTRAINTS = ['startswith', 'contains', 'endswith', 'equals'] as const
+
+/**
+ * Runtime shape-check for a hub entry's `exclude_filter` (the bundled config
+ * loads unvalidated — same defensive convention as the `versionIds`/`max_page`
+ * reads above): non-array → []; per item require a non-empty string `pattern`
+ * and a `constraint` in the closed set; `case_sensitive` coerced to boolean
+ * (absent → false). Malformed items are dropped silently — a malformed or
+ * absent exclude_filter degrades to "no filtering", never a crash and never
+ * an empty scan. Pure and total (never throws).
+ */
+function normalizeExcludeFilter(raw: unknown): HubExcludeFilterRule[] {
+  if (!Array.isArray(raw)) return []
+  const out: HubExcludeFilterRule[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const it = item as { pattern?: unknown; constraint?: unknown; case_sensitive?: unknown }
+    if (typeof it.pattern !== 'string' || it.pattern === '') continue
+    if (typeof it.constraint !== 'string') continue
+    if (!(EXCLUDE_CONSTRAINTS as readonly string[]).includes(it.constraint)) continue
+    out.push({
+      pattern: it.pattern,
+      constraint: it.constraint as HubExcludeFilterRule['constraint'],
+      case_sensitive: it.case_sensitive === true
+    })
+  }
+  return out
+}
+
+/**
+ * True when the file's BASENAME matches ANY rule under its constraint (OR
+ * composition — a file is excluded if one rule hits it). `name` may be any
+ * repo-relative path; folder structure and path prefixes are ignored
+ * (basename-only, the strictest predictable rule set for both HF and CivitAI
+ * paths). `case_sensitive` false (default) lowercases both sides. Pure and
+ * total (never throws).
+ */
+function matchesExcludeFilter(name: string, rules: HubExcludeFilterRule[]): boolean {
+  const basename = name.split('/').pop() ?? name
+  for (const rule of rules) {
+    const sensitive = rule.case_sensitive === true
+    const hay = sensitive ? basename : basename.toLowerCase()
+    const needle = sensitive ? rule.pattern : rule.pattern.toLowerCase()
+    let hit = false
+    switch (rule.constraint) {
+      case 'startswith':
+        hit = hay.startsWith(needle)
+        break
+      case 'contains':
+        hit = hay.includes(needle)
+        break
+      case 'endswith':
+        hit = hay.endsWith(needle)
+        break
+      case 'equals':
+        hit = hay === needle
+        break
+    }
+    if (hit) return true
+  }
+  return false
 }
 
 /**
@@ -345,17 +409,22 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       continue
     }
     // listFiles already applied the direct-children filter when a
-    // folder (or the root-only '') was passed — nothing further to filter here
-    const files = scanned
+    // folder (or the root-only '') was passed — nothing further to filter here.
+    // Apply the optional exclude_filter (basename-only, OR-composed) to the
+    // scanned rows; the basename rule keeps the folder-restricted basename
+    // logic below intact.
+    const exclude = normalizeExcludeFilter(d.exclude_filter)
+    const files = exclude.length > 0 ? scanned.filter((f) => !matchesExcludeFilter(f.path, exclude)) : scanned
     if ((folder !== undefined || versionIds.length > 0) && files.length === 0) {
       // listFiles additionally logs a shape-mismatch diagnostic when the
       // raw response had model files but the direct-children filter dropped
       // them all (repo-root-relative vs folder-relative path shapes).
       const scope = rootOnly ? 'repo root' : folder !== undefined ? `path "/${folder}"` : 'repo'
       const versionsNote = versionIds.length > 0 ? ` (version filter: ${versionIds.join(', ')})` : ''
-      console.warn(`[hub] diffusion entry "${d.name}" ${scope}${versionsNote} matched no files`)
+      const excludedNote = exclude.length > 0 ? ` (exclude_filter dropped ${scanned.length - files.length})` : ''
+      console.warn(`[hub] diffusion entry "${d.name}" ${scope}${versionsNote}${excludedNote} matched no files`)
       onProgress?.(
-        `No files ${rootOnly ? 'at repo root' : folder !== undefined ? `under /${folder}` : 'in repo'} in ${d.url}${versionsNote}`
+        `No files ${rootOnly ? 'at repo root' : folder !== undefined ? `under /${folder}` : 'in repo'} in ${d.url}${versionsNote}${excludedNote}`
       )
     }
     for (const f of files) {
@@ -493,6 +562,28 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       )
       onProgress?.(`Scan failed for /${folder || ''} in ${enc.url} — using configured default only`)
     }
+    // Optional exclude_filter (basename-only, OR-composed) — applied to the
+    // SCAN result only; the configured `default`/`defaults[]` files are NOT
+    // subject to it. The bundleMap membership check runs INSIDE the filtered
+    // loop below — a rule matching a bundle file's basename silently drops
+    // the bundle row; warn once per build when a dropped scanned path matches
+    // the defaultPath or a bundleMap key.
+    const exclude = normalizeExcludeFilter(enc.exclude_filter)
+    if (exclude.length > 0) {
+      const kept: RepoFile[] = []
+      for (const f of scanned) {
+        if (!matchesExcludeFilter(f.path, exclude)) {
+          kept.push(f)
+          continue
+        }
+        if (f.path === defaultPath || bundleMap.has(f.path)) {
+          console.warn(
+            `[hub] encoder entry "${diffusionType}" (${enc.url}): exclude_filter dropped the configured file "${f.path}" from the scan`
+          )
+        }
+      }
+      scanned = kept
+    }
     const seen = new Set<string>()
     for (const f of scanned) {
       if (!f.path.toLowerCase().endsWith('.gguf')) continue
@@ -613,7 +704,27 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       typeof vis.default === 'string' ? (source.normalizeFilePath?.(vis.default) ?? vis.default) : ''
     const defaultName = defaultPath.split('/').pop() ?? defaultPath
     const defaultUrl = source.resolveUrl(repo, defaultPath)
-    const files = await source.listFiles(repo)
+    let files = await source.listFiles(repo)
+    // Optional exclude_filter (basename-only, OR-composed) — applied to the
+    // SCAN result only; the configured `default` is NOT subject to it (the
+    // default-presence check below emits it regardless). Warn once per build
+    // when a dropped scanned path matches the configured default.
+    const exclude = normalizeExcludeFilter(vis.exclude_filter)
+    if (exclude.length > 0) {
+      const kept: RepoFile[] = []
+      for (const f of files) {
+        if (!matchesExcludeFilter(f.path, exclude)) {
+          kept.push(f)
+          continue
+        }
+        if (f.path === defaultPath) {
+          console.warn(
+            `[hub] vision entry "${diffusionType}" (${vis.url}): exclude_filter dropped the configured file "${f.path}" from the scan`
+          )
+        }
+      }
+      files = kept
+    }
     const seen = new Set<string>()
     for (const f of files) {
       if (!f.path.toLowerCase().endsWith('.gguf')) continue
@@ -939,7 +1050,12 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
         isDefault: true
       })
       try {
-        const files = await source.listFiles(repo, folder)
+        const filesRaw = await source.listFiles(repo, folder)
+        // Optional exclude_filter (basename-only, OR-composed) — applied to
+        // the SCAN result only; the synthesized fallback below emits the
+        // configured `default` regardless of the filter.
+        const exclude = normalizeExcludeFilter(up.exclude_filter)
+        const files = exclude.length > 0 ? filesRaw.filter((f) => !matchesExcludeFilter(f.path, exclude)) : filesRaw
         const seen = new Set<string>()
         for (const f of files) {
           if (!f.path.toLowerCase().endsWith('.gguf')) continue
@@ -1051,11 +1167,21 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       onProgress?.(`Scan failed for ${l.url} — skipping`)
       continue
     }
+    // Optional exclude_filter (basename-only, OR-composed) applied to the
+    // scanned rows; a LoRA entry has no configured default file.
+    const exclude = normalizeExcludeFilter(l.exclude_filter)
+    let droppedByFilter = 0
+    if (exclude.length > 0) {
+      const before = scanned.length
+      scanned = scanned.filter((f) => !matchesExcludeFilter(f.path, exclude))
+      droppedByFilter = before - scanned.length
+    }
     if ((folder !== undefined || versionIds.length > 0) && scanned.length === 0) {
       const scope = rootOnly ? 'repo root' : folder !== undefined ? `path "/${folder}"` : 'repo'
       const versionsNote = versionIds.length > 0 ? ` (version filter: ${versionIds.join(', ')})` : ''
-      console.warn(`[hub] lora entry "${l.label}" ${scope}${versionsNote} matched no files`)
-      onProgress?.(`No files in ${l.url}${versionsNote}`)
+      const excludedNote = droppedByFilter > 0 ? ` (exclude_filter dropped ${droppedByFilter})` : ''
+      console.warn(`[hub] lora entry "${l.label}" ${scope}${versionsNote}${excludedNote} matched no files`)
+      onProgress?.(`No files in ${l.url}${versionsNote}${excludedNote}`)
     }
     for (const f of scanned) {
       const ext = f.path.toLowerCase()
@@ -1134,11 +1260,21 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       onProgress?.(`Scan failed for ${e.url} — skipping`)
       continue
     }
+    // Optional exclude_filter (basename-only, OR-composed) applied to the
+    // scanned rows (ip_adapter entries have no configured default file).
+    const exclude = normalizeExcludeFilter(e.exclude_filter)
+    let droppedByFilter = 0
+    if (exclude.length > 0) {
+      const before = scanned.length
+      scanned = scanned.filter((f) => !matchesExcludeFilter(f.path, exclude))
+      droppedByFilter = before - scanned.length
+    }
     if ((folder !== undefined || versionIds.length > 0) && scanned.length === 0) {
       const scope = rootOnly ? 'repo root' : folder !== undefined ? `path "/${folder}"` : 'repo'
       const versionsNote = versionIds.length > 0 ? ` (version filter: ${versionIds.join(', ')})` : ''
-      console.warn(`[hub] ip_adapter entry "${e.label}" ${scope}${versionsNote} matched no files`)
-      onProgress?.(`No files in ${e.url}${versionsNote}`)
+      const excludedNote = droppedByFilter > 0 ? ` (exclude_filter dropped ${droppedByFilter})` : ''
+      console.warn(`[hub] ip_adapter entry "${e.label}" ${scope}${versionsNote}${excludedNote} matched no files`)
+      onProgress?.(`No files in ${e.url}${versionsNote}${excludedNote}`)
     }
     for (const f of scanned) {
       const ext = f.path.toLowerCase()
@@ -1208,11 +1344,21 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       onProgress?.(`Scan failed for ${e.url} — skipping`)
       continue
     }
+    // Optional exclude_filter (basename-only, OR-composed) applied to the
+    // scanned rows (clip_vision entries have no configured default file).
+    const exclude = normalizeExcludeFilter(e.exclude_filter)
+    let droppedByFilter = 0
+    if (exclude.length > 0) {
+      const before = scanned.length
+      scanned = scanned.filter((f) => !matchesExcludeFilter(f.path, exclude))
+      droppedByFilter = before - scanned.length
+    }
     if ((folder !== undefined || versionIds.length > 0) && scanned.length === 0) {
       const scope = rootOnly ? 'repo root' : folder !== undefined ? `path "/${folder}"` : 'repo'
       const versionsNote = versionIds.length > 0 ? ` (version filter: ${versionIds.join(', ')})` : ''
-      console.warn(`[hub] clip_vision entry "${e.label}" ${scope}${versionsNote} matched no files`)
-      onProgress?.(`No files in ${e.url}${versionsNote}`)
+      const excludedNote = droppedByFilter > 0 ? ` (exclude_filter dropped ${droppedByFilter})` : ''
+      console.warn(`[hub] clip_vision entry "${e.label}" ${scope}${versionsNote}${excludedNote} matched no files`)
+      onProgress?.(`No files in ${e.url}${versionsNote}${excludedNote}`)
     }
     for (const f of scanned) {
       const ext = f.path.toLowerCase()
@@ -1278,11 +1424,21 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       onProgress?.(`Scan failed for ${e.url} — skipping`)
       continue
     }
+    // Optional exclude_filter (basename-only, OR-composed) applied to the
+    // scanned rows (control_net entries have no configured default file).
+    const exclude = normalizeExcludeFilter(e.exclude_filter)
+    let droppedByFilter = 0
+    if (exclude.length > 0) {
+      const before = scanned.length
+      scanned = scanned.filter((f) => !matchesExcludeFilter(f.path, exclude))
+      droppedByFilter = before - scanned.length
+    }
     if ((folder !== undefined || versionIds.length > 0) && scanned.length === 0) {
       const scope = rootOnly ? 'repo root' : folder !== undefined ? `path "/${folder}"` : 'repo'
       const versionsNote = versionIds.length > 0 ? ` (version filter: ${versionIds.join(', ')})` : ''
-      console.warn(`[hub] control_net entry "${e.label}" ${scope}${versionsNote} matched no files`)
-      onProgress?.(`No files in ${e.url}${versionsNote}`)
+      const excludedNote = droppedByFilter > 0 ? ` (exclude_filter dropped ${droppedByFilter})` : ''
+      console.warn(`[hub] control_net entry "${e.label}" ${scope}${versionsNote}${excludedNote} matched no files`)
+      onProgress?.(`No files in ${e.url}${versionsNote}${excludedNote}`)
     }
     for (const f of scanned) {
       const ext = f.path.toLowerCase()
@@ -1414,6 +1570,10 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
           onProgress?.(`Scan failed for adetailer ${entry.url} — skipping`)
           continue
         }
+        // Optional exclude_filter (basename-only, OR-composed) applied to the
+        // scanned rows; the Case-2 default-only branch has no scan and is untouched.
+        const exclude = normalizeExcludeFilter(entry.exclude_filter)
+        if (exclude.length > 0) scanned = scanned.filter((f) => !matchesExcludeFilter(f.path, exclude))
         for (const f of scanned) {
           const ext = f.path.toLowerCase()
           if (ext.endsWith('.gguf') || ext.endsWith('.safetensors')) {
@@ -1565,6 +1725,13 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
       )
       onProgress?.(`Scan failed for /${folder || ''} in ${v.url} — using configured default only`)
     }
+
+    // Optional exclude_filter (basename-only, OR-composed) — applied to the
+    // SCAN rows only. The hasDefaultRow fallback below emits the configured
+    // `default` unconditionally, so an over-broad filter can never leave a
+    // VAE family without a default row.
+    const exclude = normalizeExcludeFilter(v.exclude_filter)
+    if (exclude.length > 0) scanned = scanned.filter((f) => !matchesExcludeFilter(f.path, exclude))
 
     const seen = new Set<string>()
     for (const f of scanned) {

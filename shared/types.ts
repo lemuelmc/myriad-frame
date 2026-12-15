@@ -80,6 +80,19 @@ export interface HubGatedEntry {
 }
 
 /**
+ * One exclude_filter rule — excludes scanned files whose BASENAME matches.
+ * Rules are OR-composed: a file is excluded if ANY rule matches it.
+ */
+export interface HubExcludeFilterRule {
+  /** substring/prefix/suffix/exact token to match against the file basename */
+  pattern: string
+  /** how pattern is matched against the basename (case per case_sensitive) */
+  constraint: 'startswith' | 'contains' | 'endswith' | 'equals'
+  /** match case-sensitively when true; default false (case-insensitive) */
+  case_sensitive?: boolean
+}
+
+/**
  * hub.json `inference_types` — per-inference-type composer metadata
  * (e.g. `text_to_video: { text_input: true, accepts: null }`). Informational:
  * the sampling.json per-type channels are the operative gates.
@@ -168,6 +181,12 @@ export interface HubDiffusionEntry {
     embedding?:       { from: string } | { from: string; use_as: string }[]
   }
   /**
+   * Optional scan-time exclusion filter: files whose BASENAME matches any
+   * rule are omitted from the catalog. OR-composed; malformed rules degrade
+   * to no filtering. Not applied to `catalog[]`-based entries (no scan).
+   */
+  exclude_filter?: HubExcludeFilterRule[]
+  /**
    * Static multi-file catalog (WAN MoE pairs): one item = one selectable
    * quant = the LOW-NOISE expert plus (optionally) its HIGH-NOISE partner.
    * When present the hub scan is skipped entirely and one catalog row is
@@ -238,6 +257,12 @@ export interface HubEncoderEntry {
    */
   path?: string
   /**
+   * Optional scan-time exclusion filter: files whose BASENAME matches any
+   * rule are omitted from the catalog. OR-composed; malformed rules degrade
+   * to no filtering. Not applied to configured `default`/`defaults[]` files.
+   */
+  exclude_filter?: HubExcludeFilterRule[]
+  /**
    * Split-file shape: an array of repo-relative file paths (or full URLs)
    * that are downloaded individually and concatenated (in order) into a
    * single file. Mutually exclusive with `default` — an entry carries ONE of
@@ -277,6 +302,12 @@ export interface HubVaeEntry {
    */
   path?: string
   /**
+   * Optional scan-time exclusion filter: files whose BASENAME matches any
+   * rule are omitted from the catalog. OR-composed; malformed rules degrade
+   * to no filtering. Not applied to the configured `default` (always emitted).
+   */
+  exclude_filter?: HubExcludeFilterRule[]
+  /**
    * Optional model-source override: a source name (`huggingface`) or a domain
    * (`huggingface.co`) that forces source selection regardless of the URL
    * host. `source` wins over `domain` when both are present. Absent → the
@@ -310,6 +341,12 @@ export interface HubVisionEntry {
   default_split_files?: string[]
   /** The combined output filename (e.g. 'model.safetensors'). Required when `default_split_files` is set. */
   default_split_file_name?: string
+  /**
+   * Optional scan-time exclusion filter: files whose BASENAME matches any
+   * rule are omitted from the catalog. OR-composed; malformed rules degrade
+   * to no filtering. Not applied to the configured `default` (always emitted).
+   */
+  exclude_filter?: HubExcludeFilterRule[]
   /**
    * Optional model-source override: a source name (`huggingface`) or a domain
    * (`huggingface.co`) that forces source selection regardless of the URL
@@ -352,6 +389,8 @@ export interface HubIpAdapterEntry {
   model_version_ids?: number[]
   /** optional pagination cap (HuggingFace entries; same rule as diffusion entries) */
   max_page?: number
+  /** optional scan-time exclusion filter (same semantics as diffusion entries) */
+  exclude_filter?: HubExcludeFilterRule[]
   families: string[]
   /** optional model-source override (same semantics as diffusion entries) */
   source?: string
@@ -373,6 +412,8 @@ export interface HubControlNetEntry {
   model_version_ids?: number[]
   /** optional pagination cap (HuggingFace entries; same rule as diffusion entries) */
   max_page?: number
+  /** optional scan-time exclusion filter (same semantics as diffusion entries) */
+  exclude_filter?: HubExcludeFilterRule[]
   /** LoRA-style global — control_net entries legitimately have no families key */
   families?: string[]
   /** optional model-source override (same semantics as diffusion entries) */
@@ -402,6 +443,8 @@ export interface HubLoraEntry {
   model_version_ids?: number[]
   /** optional pagination cap (HuggingFace entries; same rule as diffusion entries) */
   max_page?: number
+  /** optional scan-time exclusion filter (same semantics as diffusion entries) */
+  exclude_filter?: HubExcludeFilterRule[]
   /** optional model-source override (same semantics as diffusion entries) */
   source?: string
   /** optional domain override (see `source`); `source` wins when both are set. */
@@ -424,6 +467,8 @@ export interface HubPixelUpscalerEntry {
   url: string
   /** optional repo-relative folder restriction — same grammar as diffusion entries ('/' = repo-root direct children, absent = whole repo) */
   path?: string
+  /** optional scan-time exclusion filter (same semantics as diffusion entries) */
+  exclude_filter?: HubExcludeFilterRule[]
   /** repo-relative file path (or full URL) of the default upscaler model */
   default: string
   /** Optional model-source override (same semantics as the other repo sections). */
@@ -444,6 +489,8 @@ export interface HubAdetailerEntry {
   url: string
   /** optional repo-relative folder restriction — same grammar as diffusion entries ('/' = repo-root direct children, absent = whole repo) */
   path?: string
+  /** optional scan-time exclusion filter (same semantics as diffusion entries) */
+  exclude_filter?: HubExcludeFilterRule[]
   /** optional model-source override (same semantics as the other repo sections). */
   source?: string
   /** optional domain override (see `source`); `source` wins when both are set. */
