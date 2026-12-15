@@ -1,5 +1,6 @@
 {
   "name": "myriad_frame",
   "label": "Myriad Frame",
-  "version": "0.2.5"
+  "version": "0.2.5",
+  "debug": {"preview": true}
 }

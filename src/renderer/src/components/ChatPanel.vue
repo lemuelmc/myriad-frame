@@ -140,10 +140,13 @@ const loraOpen = ref(false)
 const adetailerOpen = ref(false)
 const ipAdapterOpen = ref(false)
 const controlNetOpen = ref(false)
-// Preview dialog state — shows the full sd-cli command line without running it.
+// Preview dialog state — shows the full sd-cli / audiocpp_cli command line
+// without running it.
 const previewOpen = ref(false)
 const previewCommand = ref('')
 const previewError = ref('')
+const previewMusicMode = ref(false)
+const previewTitle = computed(() => (previewMusicMode.value ? 'audiocpp_cli Command Preview' : 'sd-cli Command Preview'))
 
 // ---------- per-session composer input persistence ----------
 // The one-shot saved resolution the model watcher consumes after computing
@@ -1540,10 +1543,11 @@ watch(
       musicSeed.value = null
       musicSeedRandom.value = true
     }
-    // Keep the seed echo guard aligned with the restored session so the
-    // session-input watcher below does not treat the restore as a dialog
+    // Keep the seed/duration echo guards aligned with the restored session so
+    // the session-input watchers below do not treat the restore as a dialog
     // echo (and vice versa).
     lastHandledSeed = inputs?.musicSeed
+    lastHandledDuration = typeof inputs?.musicDuration === 'number' && inputs.musicDuration > 0 ? inputs.musicDuration : null
     // Music sampling keys (Phase 6) — restored on EVERY branch like the music
     // fields above: the dialog snapshot + the single-valued audio channels.
     musicSampling.value = inputs?.musicSampling ?? null
@@ -2171,10 +2175,12 @@ async function generateMusic(): Promise<void> {
       ...(musicDuration.value && musicDuration.value > 0 ? { durationSeconds: musicDuration.value } : {}),
       // random mode ⇒ omit (main emits a fresh seed); fixed mode pins it.
       ...(musicSeedRandom.value ? {} : typeof musicSeed.value === 'number' ? { seed: musicSeed.value } : {}),
-      // Sampling payload (Phase 6): the dialog's materialized snapshot (a
-      // plain object — never a reactive Proxy); main merges it over the
-      // sampling.json defaults (effectiveAceStepSampling).
-      ...(musicSampling.value ? { sampling: musicSampling.value } : {}),
+      // Sampling payload (Phase 6): the dialog's materialized snapshot. It
+      // CAN be a Pinia reactive Proxy (restored from session.inputs or a
+      // direct dialog-Save assignment), and structured clone throws
+      // DataCloneError ("An object could not be cloned") on Proxies — the
+      // JSON round-trip guarantees a plain, clone-safe copy.
+      ...(musicSampling.value ? { sampling: JSON.parse(JSON.stringify(musicSampling.value)) } : {}),
       // Music audio channels (D3a virtual keys) — .wav-only single values.
       ...(musicAudioInput.value.trim() ? { audioInputPath: musicAudioInput.value.trim() } : {}),
       ...(musicAudioReference.value.trim() ? { audioReferencePath: musicAudioReference.value.trim() } : {}),
@@ -2220,10 +2226,15 @@ function sendOrGenerate(): void {
 }
 
 /** The music audio:preview (Phase 7 — same flags audio:generate would emit,
- *  no spawn; debug.preview-gated in the template). */
+ *  no spawn; debug.preview-gated in the template). Opens the SAME preview
+ *  dialog the image path uses (previewOpen/previewCommand/previewError),
+ *  showing the full audiocpp_cli command line — not a console log. */
 async function previewMusic(): Promise<void> {
   if (!modelEntry.value || !sessionsStore.activeId) return
-  busy.value = true
+  previewOpen.value = true
+  previewMusicMode.value = true
+  previewError.value = ''
+  previewCommand.value = ''
   try {
     const res = await window.api.audioPreview({
       sessionId: sessionsStore.activeId,
@@ -2235,16 +2246,14 @@ async function previewMusic(): Promise<void> {
       diffusionType: modelEntry.value.diffusionType,
       modelProvider: modelEntry.value.provider,
       ...(hubEntryNameFor(modelEntry.value) ? { diffusionName: hubEntryNameFor(modelEntry.value) } : {}),
-      sampling: musicSampling.value ?? undefined,
+      // Same DataCloneError guard as generateMusic — plain copy, never a Proxy.
+      sampling: musicSampling.value ? JSON.parse(JSON.stringify(musicSampling.value)) : undefined,
       audioInputPath: musicAudioInput.value || undefined,
       audioReferencePath: musicAudioReference.value || undefined
     })
-    console.log('[audiocpp_cli]', res.command)
-    toast(`Preview: ${res.args.length} args — full command in the console`, 'ok')
+    previewCommand.value = res.command
   } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), 'err')
-  } finally {
-    busy.value = false
+    previewError.value = err instanceof Error ? err.message : String(err)
   }
 }
 
@@ -2252,6 +2261,7 @@ async function preview(): Promise<void> {
   if (!prompt.value.trim()) return
   if (!sessionsStore.activeId) { toast('No active session', 'error'); return }
   previewOpen.value = true
+  previewMusicMode.value = false
   previewError.value = ''
   previewCommand.value = ''
   // Build a GenerationRequest mirroring what generate() builds, then call
@@ -2425,17 +2435,20 @@ async function onSaveMusicSampling(snapshot: AceStepSamplingValues | null): Prom
   const id = sessionsStore.activeId
   if (!id) return
   musicSampling.value = snapshot
-  await sessionsStore.setInputs(id, { musicSampling: snapshot })
+  // JSON round-trip: setInputs ships `snapshot` over IPC (structured clone) —
+  // guarantee a plain clone-safe copy even if the dialog ever emits a
+  // reactive reference (DataCloneError: "An object could not be cloned").
+  await sessionsStore.setInputs(id, { musicSampling: JSON.parse(JSON.stringify(snapshot)) })
   musicSamplingOpen.value = false
 }
 /** The dialog's direct-writes (D1/D7 single storage): seed / duration / LoRA
  *  persist through their own inputs — never inside the snapshot.
  *
- *  Seed is the ONE exception to "dialog-only writes": the composer's seed row
- *  and the Music sampling dialog's seed row are LIVE-synced through this
- *  shared storage — a write from the dialog lands on session.inputs.musicSeed,
- *  which the composer's seed watcher mirrors back into musicSeed /
- *  musicSeedRandom (and vice versa). */
+ *  Seed and Duration are the exceptions to "dialog-only writes": the composer's
+ *  seed/duration rows and the Music sampling dialog's seed/duration rows are
+ *  LIVE-synced through shared storage — a write from the dialog lands on
+ *  session.inputs.musicSeed / session.inputs.musicDuration, which the composer's
+ *  watchers mirror back into the composer refs (and vice versa). */
 function onMusicSeed(seed: number | null): void {
   const id = sessionsStore.activeId
   if (!id) return
@@ -2487,11 +2500,40 @@ function setComposerSeed(seed: number | null): void {
   lastHandledSeed = seed
   persistInputs(sessionsStore.activeId, { musicSeed: seed })
 }
+// Composer ↔ dialog sync for Duration: same single-storage live sync as seed —
+// session.inputs.musicDuration (positive number = fixed, absent = auto). The
+// echo guard skips the store write-back that the composer/dialog writes
+// schedule through the debounced persistInputs; without it, the watcher would
+// rewrite the ref and echo straight back into the other view's input box.
+let lastHandledDuration: number | null | undefined
+watch(
+  () => sessionsStore.active?.inputs?.musicDuration,
+  (stored) => {
+    const normalized = typeof stored === 'number' && stored > 0 ? stored : null
+    if (normalized === lastHandledDuration) return
+    lastHandledDuration = normalized
+    musicDuration.value = normalized
+  }
+)
+/** Dialog → composer duration write (Save / live mirror): normalize, mirror the
+ *  ref, and mark the value as handled BEFORE the debounced persist flushes so
+ *  the watcher above treats the store write-back as an echo. (Previously passed
+ *  the ref object itself, which persistInputs' typeof guard rejected — the
+ *  dialog's duration write never persisted.) */
 function onMusicDuration(duration: number | null): void {
   const id = sessionsStore.activeId
   if (!id) return
-  musicDuration.value = duration && duration > 0 ? duration : null
-  persistInputs(id, { musicDuration })
+  const normalized = typeof duration === 'number' && duration > 0 ? duration : null
+  musicDuration.value = normalized
+  lastHandledDuration = normalized
+  persistInputs(id, { musicDuration: normalized })
+}
+/** Composer-side duration write (input @change): mark the value as handled
+ *  BEFORE the debounced persist flushes so the watcher above treats the store
+ *  write-back as an echo of the composer's own state. */
+function setComposerDuration(duration: number | null): void {
+  lastHandledDuration = duration
+  persistInputs(sessionsStore.activeId, { musicDuration: duration })
 }
 function onMusicLora(pick: { path: string; scale: number | null }): void {
   const id = sessionsStore.activeId
@@ -3156,7 +3198,7 @@ function fmtBytes(n: number): string {
             @input="persistInputs(sessionsStore.activeId, { musicLyrics: musicLyrics })"
           ></textarea>
           <div class="music-opts">
-            <label class="music-opt" title="Track duration in seconds — empty = model auto">
+            <label class="music-opt" title="Track duration in seconds — empty = model auto. Live-synced with the Music sampling dialog's duration row (shared session.inputs.musicDuration storage).">
               <span class="music-opt-label">Duration (s)</span>
               <input
                 v-model.number="musicDuration"
@@ -3166,7 +3208,7 @@ function fmtBytes(n: number): string {
                 step="1"
                 placeholder="auto"
                 :disabled="busy"
-                @change="persistInputs(sessionsStore.activeId, { musicDuration: musicDuration && musicDuration > 0 ? musicDuration : null })"
+                @change="setComposerDuration(musicDuration && musicDuration > 0 ? musicDuration : null)"
               />
             </label>
             <label class="music-opt" title="Seed — random picks a fresh one every run; fixed pins it. Live-synced with the Music sampling dialog's seed row (shared session.inputs.musicSeed storage).">
@@ -3802,7 +3844,7 @@ function fmtBytes(n: number): string {
     <div v-if="previewOpen" class="preview-overlay" @click.self="previewOpen = false">
       <div class="preview-dialog">
         <div class="preview-header">
-          <h3>sd-cli Command Preview</h3>
+          <h3>{{ previewTitle }}</h3>
           <button class="preview-close" @click="previewOpen = false" title="Close">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M18 6L6 18M6 6l12 12" />

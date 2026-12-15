@@ -1152,11 +1152,19 @@
     "ace_step_1_5": {
       "mode": "music_gen",
       "diffusion_behavior": "standalone",
+      "backend": {"show":true, "default": "auto", "choices": [
+        {"name": "auto", "label": "Auto"},
+        {"name": "best", "label": "Best"},
+        {"name": "cpu", "label": "CPU"},
+        {"name": "cuda", "label": "CUDA"},
+        {"name": "vulkan", "label": "Vulkan"},
+        {"name": "metal", "label": "Metal"}
+      ]},
       "lora": {"show": true, "accepts": ["any_directory", "any_file"]},
       "lora_scale": {"show": true, "default": null},
       "audio_input": {"show": true, "max": 1, "accepts": ["*.wav"]},
       "audio_reference": {"show": true, "max": 1, "accepts": ["*.wav"]},
-      "steps": {"show": true, "default": null},
+      "steps": {"show": true, "default": 8},
       "cfg": {"show": true, "default": 1.0},
       "sampler": {"show": true, "default": "euler", "choices": [
         {"name": "euler", "label": "Euler"},
@@ -1211,29 +1219,34 @@
       "audio_lm_top_p": {"show": true, "default": null},
       "audio_lm_repetition_penalty": {"show": true, "default": null},
       "audio_codes": {"show": true, "default": null},
-      "weight_type": {"show": true, "default": "native", "choices": [
+      "weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
         {"name": "native", "label": "Native"},
         {"name": "f32", "label": "F32"},
         {"name": "f16", "label": "F16"},
         {"name": "bf16", "label": "BF16"},
         {"name": "q8_0", "label": "Q8_0"}
       ]},
-      "audio_dit_attention": {"show": true, "default": "auto", "choices": [
+      "audio_dit_attention": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
         {"name": "auto", "label": "Auto"},
         {"name": "eager", "label": "Eager"},
         {"name": "flash", "label": "Flash"}
       ]},
-      "audio_perf_mode": {"show": true, "default": "off", "choices": [
+      "audio_perf_mode": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
         {"name": "off", "label": "Off"},
         {"name": "cuda_perf", "label": "CUDA"}
       ]},
       "audio_vae_tile_frames": {"show": true, "default": null},
       "audio_vae_tile_overlap_frames": {"show": true, "default": null},
-      "audio_mem_saver": {"show": true, "default": false, "choices": [
+      "audio_mem_saver": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
         {"name": "false", "label": "False"},
         {"name": "true", "label": "True"}
       ]},
-      "planner_weight_type": {"show": true, "default": "native", "choices": [
+      "planner_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
         {"name": "native", "label": "Native"},
         {"name": "f32", "label": "F32"},
         {"name": "f16", "label": "F16"},

@@ -137,6 +137,18 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
     '--backend', paths.backend,
     '--text', quotePrompt(req.prompt ?? '')
   ]
+  // Sampling-driven `--backend` override (sampling.json `backend` descriptor):
+  // 'auto' = the app-side detection already baked into paths.backend (the
+  // handler resolves it via audioBackendFor on the runtime platform key);
+  // 'best' = let audio.cpp auto-select (a real CLI token, emitted verbatim);
+  // anything else is emitted as-is. The override REPLACES the detected token
+  // in place (no duplicate --backend flag).
+  const backendChoice = typeof s.backend === 'string' ? s.backend.trim() : ''
+  if (backendChoice && backendChoice !== 'auto') {
+    const backendIdx = args.indexOf('--backend')
+    if (backendIdx >= 0) args[backendIdx + 1] = backendChoice
+    else args.push('--backend', backendChoice)
+  }
   // emit-when-set helpers (D1b): numbers use != null (never truthiness —
   // lmTopK 0 / shift 0 / repaintStart 0 are legitimate values), strings
   // require a non-empty trim.
@@ -215,12 +227,23 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
   }
 
   // ---------- performance / session options (all routes; uniform D1b rule) ----------
-  pushSess('weight_type', s.weightType, str, (x) => x as string)
-  pushSess('dit_attention', s.ditAttention, str, (x) => x as string)
-  pushSess('perf_mode', s.perfMode, str, (x) => x as string)
-  pushSess('planner_weight_type', s.plannerWeightType, str, (x) => x as string)
-  pushSess('text_encoder_weight_type', s.textEncoderWeightType, str, (x) => x as string)
-  pushSess('vae_weight_type', s.vaeWeightType, str, (x) => x as string)
+  // Weight-type guards: the runtime's tensor-storage parser rejects 'native'
+  // (and the 'none' sentinel) with "unsupported tensor storage type" — omit
+  // those so the CLI's own default applies (the documented native default is
+  // the storage the model loads with anyway).
+  // dit_attention: the runtime accepts ONLY auto | eager | flash — a 'none'
+  // sentinel (the sampling.json default) is normalized to null upstream, and
+  // the guard below is defense-in-depth so it can never reach the CLI.
+  // perf_mode: the runtime accepts ONLY off | cuda_perf — same 'none'-sentinel
+  // treatment (the CLI default 'off' applies when omitted).
+  const wtOk = (x: unknown): boolean => str(x) && (x as string) !== 'native' && (x as string) !== 'none'
+  const sentOk = (x: unknown): boolean => str(x) && (x as string) !== 'none'
+  pushSess('weight_type', s.weightType, wtOk, (x) => x as string)
+  pushSess('dit_attention', s.ditAttention, sentOk, (x) => x as string)
+  pushSess('perf_mode', s.perfMode, sentOk, (x) => x as string)
+  pushSess('planner_weight_type', s.plannerWeightType, wtOk, (x) => x as string)
+  pushSess('text_encoder_weight_type', s.textEncoderWeightType, wtOk, (x) => x as string)
+  pushSess('vae_weight_type', s.vaeWeightType, wtOk, (x) => x as string)
   pushSess('vae_tile_frames', s.vaeTileFrames, num, (x) => String(x))
   pushSess('vae_tile_overlap_frames', s.vaeTileOverlapFrames, num, (x) => String(x))
   if (s.memSaver != null) pushSess('mem_saver', s.memSaver, (x) => x != null, (x) => (x === true ? 'true' : 'false'))

@@ -96,7 +96,9 @@ const showAdvanced = ref(false)
 // the single persisted session.inputs.musicSeed storage: valid integer =
 // fixed, absent/null = random). The refs mirror that state, so a change made
 // in EITHER place shows up in the other the moment it happens; emits only
-// write the shared value (never a divergent copy).
+// write the shared value (never a divergent copy). The same live sync applies
+// to the Duration row (session.inputs.musicDuration: positive = fixed,
+// absent/null = auto) — one `syncing` guard covers both rows.
 const seedMode = ref<'random' | 'fixed'>('random')
 const seedInput = ref<number | null>(null)
 let lastFixed: number | null = null
@@ -104,15 +106,18 @@ let syncing = false
 /** Last seed value emitted toward the composer (echo guard — the composer's
  *  setInputs write-back must not re-sync the dialog with its own echo). */
 let lastEmittedSeed: number | null | undefined
+/** Last duration value emitted toward the composer (same echo guard). */
+let lastEmittedDuration: number | null | undefined
 function randomSeed(): number {
   return Math.floor(Math.random() * 0x80000000)
 }
-/** Push the persisted seed state into the dialog's mirror refs. Guarded by
- *  `syncing` so the programmatic writes never re-trigger the seedMode /
- *  seedInput watchers (which would clobber the synced values or emit an
- *  echo back at the composer). */
+/** Push the persisted seed + duration state into the dialog's mirror refs.
+ *  Guarded by `syncing` so the programmatic writes never re-trigger the
+ *  seedMode / seedInput / durationInput watchers (which would clobber the
+ *  synced values or emit echoes back at the composer). */
 function syncSeed(): void {
   const stored = sessionsStore.active?.inputs?.musicSeed
+  const storedDur = sessionsStore.active?.inputs?.musicDuration
   syncing = true
   if (isValidSeed(stored)) {
     seedInput.value = stored
@@ -122,8 +127,10 @@ function syncSeed(): void {
     seedInput.value = null
     seedMode.value = 'random'
   }
+  durationInput.value = typeof storedDur === 'number' && storedDur > 0 ? storedDur : null
   syncing = false
   lastEmittedSeed = stored
+  lastEmittedDuration = durationInput.value
 }
 /** Emit the current dialog state toward the composer (shared storage write),
  *  recording it in the echo guard so the store write-back watcher skips it.
@@ -165,15 +172,17 @@ watch(
     if (seedMode.value === 'fixed' && isValidSeed(v)) emitSeed(v)
   }
 )
-// Re-sync whenever the session's persisted seed changes from OUTSIDE this
-// dialog (the composer's seed row / reroll dice) — the two views stay in
-// lockstep without waiting for a Save. The echo guard skips the write-back
-// of our own emits (which already updated the refs).
+// Re-sync whenever the session's persisted seed or duration changes from
+// OUTSIDE this dialog (the composer's seed row / reroll dice / duration input)
+// — the two views stay in lockstep without waiting for a Save. The echo guard
+// skips the write-back of our own emits (which already updated the refs).
 watch(
-  () => sessionsStore.active?.inputs?.musicSeed,
-  (stored) => {
+  [() => sessionsStore.active?.inputs?.musicSeed, () => sessionsStore.active?.inputs?.musicDuration],
+  () => {
     if (syncing) return
-    if (stored === lastEmittedSeed) return
+    const storedDur = sessionsStore.active?.inputs?.musicDuration
+    const normalizedDur = typeof storedDur === 'number' && storedDur > 0 ? storedDur : null
+    if (sessionsStore.active?.inputs?.musicSeed === lastEmittedSeed && normalizedDur === lastEmittedDuration) return
     syncSeed()
   }
 )
@@ -185,8 +194,25 @@ watch(
 )
 
 // Duration row (text2music ONLY — D7; writes DIRECTLY to musicDuration).
+// Live-mirrored with the composer's duration input through the shared
+// session.inputs.musicDuration storage (same pattern as the seed row above).
 const durationInput = ref<number | null>(null)
 const durationVisible = computed(() => routeFor(draft.task) === 'text2music')
+/** Emit the current duration toward the composer (shared storage write),
+ *  recording it in the echo guard so the composer's watcher skips its own
+ *  write-back. Invalid intermediate values are ignored (Save's clamp stays
+ *  authoritative); the composer's persistInputs debounce coalesces writes. */
+function emitDuration(value: number | null): void {
+  if (!(typeof value === 'number' && value > 0)) return
+  lastEmittedDuration = value
+  emit('duration', value)
+}
+watch(durationInput, (v) => {
+  if (syncing) return
+  // Live mirror of the numeric input into the shared persisted value, so the
+  // composer's duration field updates while the dialog is open.
+  if (typeof v === 'number' && v > 0) emitDuration(Math.floor(v))
+})
 
 // LoRA (music-local single-adapter pick, D6 — NOT the image inputs.lora dir).
 const loraPath = ref('')
@@ -251,6 +277,7 @@ function save(): void {
     emitSeed(Math.min(Math.floor(seedInput.value as number), SEED_MAX))
   }
   emit('duration', durationVisible.value && typeof durationInput.value === 'number' && durationInput.value > 0 ? Math.floor(durationInput.value) : null)
+  lastEmittedDuration = durationVisible.value && typeof durationInput.value === 'number' && durationInput.value > 0 ? Math.floor(durationInput.value) : null
   emit('lora', { path: loraPath.value.trim(), scale: loraScale.value })
   emit('save', normalized)
 }
@@ -321,8 +348,15 @@ onBeforeUnmount(() => {
         </label>
 
         <!-- ===== Common (all routes) ===== -->
+        <label v-if="rowVisible('backend', 'backend') || !entry" class="kv-row">
+          <span>Backend</span>
+          <select v-model="draft.backend">
+            <option v-for="c in choices('backend')" :key="c.name" :value="c.name">{{ c.label }}</option>
+          </select>
+        </label>
+        <p v-if="rowVisible('backend', 'backend')" class="faint">Auto = the app detects the best backend from this machine; Best = let audio.cpp auto-select.</p>
         <label v-if="rowVisible('steps', 'steps') || !entry" class="kv-row">
-          <span>Inference steps</span>
+          <span>Steps</span>
           <input v-model.number="draft.steps" type="number" min="1" max="64" placeholder="(CLI default)" />
         </label>
         <label v-if="rowVisible('cfg', 'cfg') || !entry" class="kv-row">
@@ -342,7 +376,7 @@ onBeforeUnmount(() => {
         </label>
         <label v-if="rowVisible('negative', 'negative') || !entry" class="kv-row">
           <span>Negative prompt</span>
-          <input v-model="draft.negative" type="text" placeholder="(CLI default)" />
+          <textarea v-model="draft.negative" rows="2" placeholder="(CLI default)"></textarea>
         </label>
 
         <!-- Seed (all routes) — writes DIRECTLY to musicSeed (D1); never

@@ -282,7 +282,12 @@ async function purgeStalePaint(req: GenerationRequest): Promise<never> {
 function effectiveAceStepSampling(
   diffusionType: string,
   cfg: AllConfigs,
-  reqSampling?: AceStepSamplingValues | null
+  reqSampling?: AceStepSamplingValues | null,
+  /** The app-side auto-detected `--backend` token (audioBackendFor on the
+   *  runtime platform key). Fills sampling.backend when the merged result is
+   *  unset/absent — the descriptor default is 'auto', which the emission site
+   *  resolves to this token. */
+  detectedBackend?: string | null
 ): AceStepSamplingValues {
   // The music descriptors are untyped JSON passthrough (mode: 'music_gen' is
   // outside the image SamplingDefaults union) — route through unknown for the
@@ -308,10 +313,18 @@ function effectiveAceStepSampling(
   // Normalize the merged result (valid as-is / empty→null / 'none'→null /
   // string-bools→boolean) — the raw JSON defaults may carry string "true"/
   // "false" choices and "none" sentinels the emission site must not see.
-  return normalizeAceStepOverrides(
+  const normalized = normalizeAceStepOverrides(
     { ...fromDescriptor, ...(reqSampling ?? {}) },
     ACE_STEP_FALLBACK
   )
+  // 'auto' (or unset) backend ⇒ the app-side detected token (the caller's
+  // audioBackendFor result); 'best' and explicit tokens pass through for the
+  // emission site. normalizeAceStepOverrides returns a DEEP-FROZEN snapshot
+  // (deepFreezeAceStep) — never assign onto it; rebuild via spread instead.
+  if (!normalized.backend || normalized.backend === 'auto') {
+    return { ...normalized, backend: detectedBackend ?? 'best' }
+  }
+  return normalized
 }
 
 function effectiveSampling(diffusionType: string, cfg: AllConfigs): SamplingDefaults {
@@ -2838,7 +2851,8 @@ export function registerIpc(): void {
     // (The family constant is declared just below for the pathFor chain;
     //  inline the literal here to avoid a use-before-declaration.)
     const cfg = loadAllConfigs()
-    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling)
+    const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
+    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling, detectedBackend)
     const route = aceStepRouteFor(sampling.task)
     // Resolve the audio channel paths (existence-checked; the composer only
     // sends existing paths, but a stale path must not spawn an opaque CLI fail).
@@ -2960,7 +2974,10 @@ export function registerIpc(): void {
     }
     const gen = audiocpp.generate(binary, resolvedReq, {
       model: modelPath,
-      backend: audioBackendFor(getInitState().platform?.audioRuntimeKey),
+      // The resolved sampling's backend is authoritative ('auto' was already
+      // replaced with the detected token in effectiveAceStepSampling); the
+      // detected token is the fallback for any path that skips resolution.
+      backend: sampling.backend || detectedBackend,
       output: outputPath
     }, {
       onProgress: (step, totalSteps) => {
@@ -3020,7 +3037,8 @@ export function registerIpc(): void {
    *  the same errors a real send would. */
   ipcMain.handle('audio:preview', async (_e, req: AudioGenerationRequest): Promise<{ binary: string; args: string[]; command: string }> => {
     const cfg = loadAllConfigs()
-    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling)
+    const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
+    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling, detectedBackend)
     const route = aceStepRouteFor(sampling.task)
     const audioInputPath =
       typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
@@ -3065,7 +3083,7 @@ export function registerIpc(): void {
     }
     const args = buildAudioArgs(resolvedReq, {
       model: modelPath,
-      backend: audioBackendFor(getInitState().platform?.audioRuntimeKey),
+      backend: sampling.backend || detectedBackend,
       output: newMusicOutputPath(req.sessionId)
     })
     const quoteArg = (a: string): string => /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a

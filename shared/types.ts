@@ -1930,6 +1930,10 @@ export interface AudioGenerationRequest {
 export interface AceStepSamplingValues {
   /** task-route name from the audio_task choices (text_to_music / complete / extract / cover / cover_no_fsq / repaint / lego) */
   task?: string | null
+  /** audiocpp_cli `--backend` token (sampling.json `backend` descriptor): 'auto'
+   *  = the APP-side detection (audioBackendFor on the runtime platform key),
+   *  'best' = let audio.cpp auto-select, or an explicit cpu/cuda/vulkan/metal. */
+  backend?: string | null
   /** CFG guidance (--guidance-scale); unset ⇒ the CLI's own route default applies */
   cfg?: number | null
   /** diffusion sampler (→ --request-option sampler_mode) */
@@ -2021,6 +2025,7 @@ export interface AceStepSamplingValues {
  */
 export const ACE_STEP_SAMPLING_KEY_MAP: Record<string, keyof AceStepSamplingValues> = {
   audio_task: 'task',
+  backend: 'backend',
   steps: 'steps',
   cfg: 'cfg',
   sampler: 'sampler',
@@ -2075,6 +2080,7 @@ export const ACE_STEP_SAMPLING_KEY_MAP: Record<string, keyof AceStepSamplingValu
  */
 export const ACE_STEP_ROUTE_ELIGIBILITY: Record<string, string[] | 'all'> = {
   // --- common / all routes ---
+  backend: 'all',
   steps: 'all',
   cfg: 'all',
   sampler: 'all',
@@ -2127,6 +2133,7 @@ export const ACE_STEP_ROUTE_ELIGIBILITY: Record<string, string[] | 'all'> = {
  */
 export const ACE_STEP_FALLBACK: AceStepSamplingValues = {
   task: null,
+  backend: null,
   cfg: null,
   sampler: null,
   shift: null,
@@ -2167,8 +2174,11 @@ export const ACE_STEP_FALLBACK: AceStepSamplingValues = {
 
 /** Normalize a raw ACE-Step value to a boolean | null: accepts the boolean
  *  form AND the string choices "true"/"false" (sampling.json mixes both —
- *  mem_saver's default is boolean false while its choices are strings;
- *  prefix_bucketing's default is boolean true). '' / null / invalid ⇒ null. */
+ *  prefix_bucketing's default is boolean true while its choices are booleans).
+ *  '' / null / invalid / the 'none' sentinel ⇒ null (D1b's uniform
+ *  null-omission rule — mem_saver routes through normalizeAceStepMemSaver
+ *  instead, which carries the same 'none' ⇒ null behavior with an explicit
+ *  sentinel comment). */
 function normalizeAceStepBool(v: unknown): boolean | null {
   if (typeof v === 'boolean') return v
   if (v === 'true') return true
@@ -2197,6 +2207,18 @@ function normalizeAceStepTri(v: unknown): 'true' | 'false' | null {
   return null
 }
 
+/** Normalize a raw mem_saver value to boolean | null: accepts the boolean form
+ *  AND the string choices "true"/"false" (sampling.json mixes both — mem_saver's
+ *  choices are strings). The 'none' sentinel ⇒ null ("emit NOTHING — the CLI
+ *  default false applies"): mem_saver's sampling.json default is the string
+ *  'none', which must never surface as a boolean choice. '' / invalid ⇒ null. */
+function normalizeAceStepMemSaver(v: unknown): boolean | null {
+  if (typeof v === 'boolean') return v
+  if (v === 'true') return true
+  if (v === 'false') return false
+  return null
+}
+
 /**
  * Normalize a raw ACE-Step sampling payload (whitelist pattern, mirroring the
  * image `sampling` whitelist in sessions.setInputs): valid values stored as-is,
@@ -2206,17 +2228,39 @@ function normalizeAceStepTri(v: unknown): 'true' | 'false' | null {
  * Returns a FRESH PLAIN object (structured-clone safe — never persist a
  * reactive Proxy directly; Phase 5).
  */
+/** Deep-freeze helper for the normalize result: every value in the returned
+ *  snapshot is a JSON primitive (string | number | boolean | null), so a plain
+ *  Object.freeze is enough — but it also makes the "structured-clone safe"
+ *  guarantee self-enforcing (a future non-primitive field would surface as a
+ *  loud freeze/assignment error in dev instead of a silent DataCloneError at
+ *  the IPC boundary). */
+function deepFreezeAceStep<T>(o: T): T {
+  for (const v of Object.values(o as Record<string, unknown>)) {
+    if (v !== null && typeof v === 'object') deepFreezeAceStep(v)
+  }
+  return Object.freeze(o)
+}
+
 export function normalizeAceStepOverrides(
   patch: Partial<AceStepSamplingValues> | null | undefined,
   prev?: AceStepSamplingValues | null
 ): AceStepSamplingValues {
-  const out: AceStepSamplingValues = { ...(prev ?? {}) }
-  const p = patch ?? {}
+  // JSON round-trip FIRST so any reactive Proxy in `prev` (e.g. a snapshot
+  // read straight off the Pinia store's active.inputs.musicSampling) is
+  // replaced with plain data BEFORE the spread copies it — Vue Proxies are
+  // not structured-cloneable, and a spread copies a Proxy reference
+  // verbatim, which would throw DataCloneError at the next IPC send.
+  const base = JSON.parse(JSON.stringify(prev ?? {})) as AceStepSamplingValues
+  const out: AceStepSamplingValues = { ...base }
+  const p = JSON.parse(JSON.stringify(patch ?? {})) as Partial<AceStepSamplingValues>
   const set = <K extends keyof AceStepSamplingValues>(key: K, v: AceStepSamplingValues[K] | null): void => {
     ;(out as Record<string, unknown>)[key] = v
   }
   // task: keep the raw choice string; absent keeps previous.
   if (p.task !== undefined) set('task', normalizeAceStepStr(p.task))
+  // backend: raw choice string ('auto' / 'best' / cpu / cuda / vulkan / metal);
+  // the emission site resolves 'auto' via the app-side platform detection.
+  if (p.backend !== undefined) set('backend', normalizeAceStepStr(p.backend))
   // numbers (any finite, incl 0):
   for (const key of ['cfg', 'shift', 'bpm', 'repaintStart', 'repaintEnd', 'repaintStrength', 'coverStrength', 'coverNoiseStrength', 'lmTemperature', 'lmGuidanceScale', 'lmTopK', 'lmTopP', 'lmRepetitionPenalty', 'steps', 'vaeTileFrames', 'vaeTileOverlapFrames'] as const) {
     if (p[key] !== undefined) set(key, normalizeAceStepNum(p[key]))
@@ -2242,14 +2286,40 @@ export function normalizeAceStepOverrides(
     const s = normalizeAceStepStr(p.repaintMode)
     set('repaintMode', s && s !== 'none' ? s : null)
   }
-  // booleans (accept boolean + "true"/"false" strings):
-  if (p.memSaver !== undefined) set('memSaver', normalizeAceStepBool(p.memSaver))
+  // 'none' sentinels that mean "emit NOTHING — the CLI default applies":
+  //   weight_type: the runtime rejects 'native' (and the 'none' sentinel);
+  //     the documented native default is the storage the model loads with.
+  //   perf_mode: the CLI default is 'off' — 'none' must not emit, since the
+  //     runtime's perf_mode parser only accepts off | cuda_perf.
+  //   dit_attention: ace_step.dit_attention only accepts auto | eager |
+  //     flash — 'none' must not emit (the CLI default 'auto' applies).
+  //   planner_weight_type: same rejection rule as weight_type (shared key).
+  if (p.weightType !== undefined) {
+    const s = normalizeAceStepStr(p.weightType)
+    set('weightType', s && s !== 'none' && s !== 'native' ? s : null)
+  }
+  if (p.perfMode !== undefined) {
+    const s = normalizeAceStepStr(p.perfMode)
+    set('perfMode', s && s !== 'none' ? s : null)
+  }
+  if (p.ditAttention !== undefined) {
+    const s = normalizeAceStepStr(p.ditAttention)
+    set('ditAttention', s && s !== 'none' ? s : null)
+  }
+  if (p.plannerWeightType !== undefined) {
+    const s = normalizeAceStepStr(p.plannerWeightType)
+    set('plannerWeightType', s && s !== 'none' && s !== 'native' ? s : null)
+  }
+  // booleans (accept boolean + "true"/"false" strings; 'none' ⇒ null —
+  // mem_saver's sampling.json default is the string 'none', which must never
+  // surface as a boolean choice):
+  if (p.memSaver !== undefined) set('memSaver', normalizeAceStepMemSaver(p.memSaver))
   if (p.plannerPrefixBucketing !== undefined) set('plannerPrefixBucketing', normalizeAceStepBool(p.plannerPrefixBucketing))
   // tri-state planner projection/decode keys ('none' ⇒ null):
   if (p.plannerFusedProjections !== undefined) set('plannerFusedProjections', normalizeAceStepTri(p.plannerFusedProjections))
   if (p.plannerF16Decode !== undefined) set('plannerF16Decode', normalizeAceStepTri(p.plannerF16Decode))
   if (p.plannerIndependentCfgPrefill !== undefined) set('plannerIndependentCfgPrefill', normalizeAceStepTri(p.plannerIndependentCfgPrefill))
-  return out
+  return deepFreezeAceStep(out)
 }
 
 /** Result of `audio:generate` — the generated .wav under data/output/<sessionId>/. */
