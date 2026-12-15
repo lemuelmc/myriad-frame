@@ -941,15 +941,46 @@ export function validateHubConfig(cfg: unknown): string | undefined {
       return 'hub config "repo.llm" must be an object when present'
     }
     const llobj = llm as Record<string, unknown>
-    // system_prompts — a string -> string record (empty allowed).
+    // system_prompts — an array of { family, role, for? } entries (empty allowed).
     const prompts = llobj['system_prompts']
     if (prompts !== undefined && prompts !== null) {
-      if (typeof prompts !== 'object' || Array.isArray(prompts)) {
-        return 'hub config "repo.llm.system_prompts" must be an object when present'
+      if (!Array.isArray(prompts)) {
+        return 'hub config "repo.llm.system_prompts" must be an array when present'
       }
-      for (const [key, v] of Object.entries(prompts as Record<string, unknown>)) {
-        if (typeof v !== 'string' || v === '') {
-          return `repo.llm.system_prompts["${key}"] must be a non-empty string`
+      for (let i = 0; i < prompts.length; i++) {
+        const p = prompts[i]
+        if (p === null || typeof p !== 'object' || Array.isArray(p)) {
+          return `repo.llm.system_prompts[${i}] must be an object`
+        }
+        const po = p as Record<string, unknown>
+        // family — a non-empty string OR a non-empty array of non-empty strings.
+        const fam = po['family']
+        if (typeof fam === 'string') {
+          if (fam === '') return `repo.llm.system_prompts[${i}].family must be a non-empty string`
+        } else if (Array.isArray(fam)) {
+          if (fam.length === 0) {
+            return `repo.llm.system_prompts[${i}].family must be a non-empty string or a non-empty array of non-empty strings`
+          }
+          for (let j = 0; j < fam.length; j++) {
+            const f = fam[j]
+            if (typeof f !== 'string' || f === '') {
+              return `repo.llm.system_prompts[${i}].family must be a non-empty string or a non-empty array of non-empty strings`
+            }
+          }
+        } else {
+          return `repo.llm.system_prompts[${i}].family must be a non-empty string or a non-empty array of non-empty strings`
+        }
+        // role — a non-empty string.
+        const role = po['role']
+        if (typeof role !== 'string' || role === '') {
+          return `repo.llm.system_prompts[${i}].role must be a non-empty string`
+        }
+        // for — optional non-empty string.
+        if (po['for'] !== undefined) {
+          const f = po['for']
+          if (typeof f !== 'string' || f === '') {
+            return `repo.llm.system_prompts[${i}].for must be a non-empty string when present`
+          }
         }
       }
     }

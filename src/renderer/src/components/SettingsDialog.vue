@@ -1521,9 +1521,15 @@ async function installLlmRuntime(): Promise<void> {
 
 // ---------- Language Inference ----------
 const llmHubDefault = computed(() => appStore.configs?.hub.repo?.llm?.default)
-const llmHubSystemPrompt = computed(
-  () => appStore.configs?.hub.repo?.llm?.system_prompts?.['llm'] ?? ''
-)
+// The placeholder shows the hub's fallback system prompt: the first
+// `family: 'default'` entry WITHOUT a `for` (the plain enhance target) from
+// the family-aware system_prompts array. The override still wins over every
+// family prompt — no behavioral change here.
+const llmHubSystemPrompt = computed(() => {
+  const entries = appStore.configs?.hub.repo?.llm?.system_prompts ?? []
+  const def = entries.find((e) => e.family === 'default' && e.for === undefined)
+  return def?.role ?? ''
+})
 
 const LLM_CACHE_TYPES = ['f16', 'bf16', 'q8_0', 'q5_1', 'q4_0'] as const
 

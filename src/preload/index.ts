@@ -250,8 +250,10 @@ const api = {
   upscaleStart: (req: UpscaleRequest): Promise<UpscaleResult> => ipcRenderer.invoke('upscale:start', req),
 
   // llm (prompt enhancer)
-  /** One-shot prompt enhancement through the configured llama.cpp model. */
-  llmEnhance: (prompt: string): Promise<LlmEnhanceResult> => ipcRenderer.invoke('llm:enhance', prompt),
+  /** One-shot prompt enhancement through the configured llama.cpp model.
+   *  `family` selects the hub system_prompts entry; `target` discriminates
+   *  ('lyric_gen' = the lyrics writer). */
+  llmEnhance: (req: { prompt: string; family?: string; target?: string }): Promise<LlmEnhanceResult> => ipcRenderer.invoke('llm:enhance', req),
   /** Cancel the in-flight enhancement (the Enhance button's second click). */
   llmStop: (): Promise<void> => ipcRenderer.invoke('llm:stop'),
   /** Runtime + model status for the Settings → Language Models row + Enhance gating. */

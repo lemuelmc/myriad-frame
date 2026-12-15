@@ -2332,7 +2332,10 @@ function copyPreview(): void {
 
 // ---------- prompt enhancer (LLM) ----------
 // Icon-only Enhance button in the composer toolbar: rewrites the prompt
-// through the configured llama.cpp model + system prompt. While an
+// through the configured llama.cpp model + system prompt (family-aware — the
+// selected model's diffusionType selects the hub repo.llm.system_prompts
+// entry). In music mode it SEQUENCES two enhancements (user-confirmed
+// design): prompt first, then the lyrics box (target 'lyric_gen'). While an
 // enhancement runs the button pulses and a second click CANCELS it
 // (llm:stop — the Send→Stop pattern); on success the textarea content is
 // replaced with the enhanced prompt; errors surface as toasts (including the
@@ -2343,12 +2346,27 @@ async function enhance(): Promise<void> {
     await window.api.llmStop()
     return
   }
+  if (busy.value) return
   const text = prompt.value.trim()
-  if (!text || busy.value) return
+  const lyrics = musicLyrics.value.trim()
+  // Return early only when BOTH are empty — lyrics-only requests (music
+  // mode) stay valid, scoped so stale lyrics in image mode never fire.
+  if (!text && !(isMusicMode.value && lyrics)) return
+  const family = diffusionType.value
   enhancing.value = true
   try {
-    const res = await window.api.llmEnhance(text)
-    if (res.text) prompt.value = res.text
+    // Call 1 — the prompt (skipped when empty; music mode may be lyrics-only).
+    if (text) {
+      const res = await window.api.llmEnhance({ prompt: text, family })
+      if (res.text) prompt.value = res.text
+    }
+    // Call 2 — the lyrics (music mode only; skipped when empty). The
+    // lyric_gen entry's prompt says "Output ONLY the final lyrics with
+    // section tags" — no extra stripping needed (stripFences runs in main).
+    if (isMusicMode.value && lyrics) {
+      const res = await window.api.llmEnhance({ prompt: lyrics, family, target: 'lyric_gen' })
+      if (res.text) musicLyrics.value = res.text
+    }
   } catch (err) {
     const msg = (err as Error)?.message ?? ''
     // The cancel path rejects with a sentinel the renderer recognizes —
@@ -3590,7 +3608,7 @@ function fmtBytes(n: number): string {
             :class="{ active: enhancing }"
             title="Enhance prompt"
             aria-label="Enhance prompt"
-            :disabled="busy || (!prompt.trim() && !enhancing)"
+            :disabled="busy || (!prompt.trim() && !enhancing && !(isMusicMode && musicLyrics.trim()))"
             @click="enhance()"
           >
             <!-- sparkles / wand — while enhancing the icon pulses and a second

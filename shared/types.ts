@@ -588,10 +588,20 @@ export interface HubLlmDefault {
   repeat_penalty: number
 }
 
+/** One `repo.llm.system_prompts` entry — a system prompt for a model family (and optional target). */
+export interface LlmSystemPromptEntry {
+  /** family name(s) this prompt applies to; 'default' = fallback */
+  family: string | string[]
+  /** optional target discriminator — 'lyric_gen' = the lyrics writer */
+  for?: string
+  /** the prompt text */
+  role: string
+}
+
 /** The hub.json repo.llm section (LLM prompt enhancer). Optional — older overrides lack it. */
 export interface HubLlmSection {
-  /** prompt id -> default system prompt (the enhancer reads the 'llm' key) */
-  system_prompts?: Record<string, string>
+  /** family-aware system prompts (array of { family, role, for? } entries) */
+  system_prompts?: LlmSystemPromptEntry[]
   /** provider key -> LLM repo entry (explicit catalog, no repo scan) */
   models?: Record<string, HubLlmEntry>
   /** the default enhancer configuration (resolved through the catalog) */
@@ -1616,13 +1626,13 @@ export interface LlmModelSelection {
 /**
  * LLM prompt-enhancer settings (data/settings.json `llm`). Every field is
  * optional: absent keys inherit the hub default (`repo.llm.default` /
- * `repo.llm.system_prompts.llm`). `systemPrompt: null` and a dropped key
- * both mean "inherit the hub default".
+ * `repo.llm.system_prompts` — the family/target-resolved entry).
+ * `systemPrompt: null` and a dropped key both mean "inherit the hub default".
  */
 export interface LlmSettings {
   /** absent → hub.repo.llm.default resolved through the catalog */
   model?: LlmModelSelection
-  /** null/'' → hub default (repo.llm.system_prompts.llm) */
+  /** null/'' → hub default (repo.llm.system_prompts — family/target-resolved entry) */
   systemPrompt?: string | null
   /** flash attention: 'on' | 'off' */
   flashAttention?: 'on' | 'off'

@@ -1188,7 +1188,17 @@
         {"name": "a_sharp", "label": "A# / Bb"},
         {"name": "b", "label": "B"}
       ]},
-      "audio_time_signature": {"show": true, "default": null},
+      "audio_time_signature": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None (Auto)"},
+        {"name": "2/4", "label": "2/4"},
+        {"name": "3/4", "label": "3/4"},
+        {"name": "4/4", "label": "4/4"},
+        {"name": "5/4", "label": "5/4"},
+        {"name": "6/4", "label": "6/4"},
+        {"name": "7/4", "label": "7/4"},
+        {"name": "9/8", "label": "9/8"},
+        {"name": "12/8", "label": "12/8"}
+      ]},
       "audio_language": {"show": true, "default": null},
       "audio_task": {"show": true, "default": "text_to_music", "choices": [
         {"name": "text_to_music", "label": "Text to music"},

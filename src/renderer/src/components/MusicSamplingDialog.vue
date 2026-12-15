@@ -411,7 +411,10 @@ onBeforeUnmount(() => {
         </label>
         <label v-if="rowVisible('audio_time_signature', 'timeSignature') || !entry" class="kv-row">
           <span>Time signature</span>
-          <input v-model="draft.timeSignature" type="text" placeholder="(auto)" />
+          <select v-model="draft.timeSignature">
+            <option value="">(auto)</option>
+            <option v-for="c in choices('audio_time_signature')" :key="c.name" :value="c.name">{{ c.label }}</option>
+          </select>
         </label>
         <label v-if="rowVisible('audio_language', 'language') || !entry" class="kv-row">
           <span>Language</span>

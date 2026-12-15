@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { CatalogEntry } from '@shared/types'
+import type { CatalogEntry, HubConfig, LlmSystemPromptEntry } from '@shared/types'
 import { getAppRoot, loadHubConfig } from './config'
 import { getInitState } from './init'
 import { createModelsService } from './models'
@@ -54,6 +54,66 @@ const settings = createSettingsService()
 const models = createModelsService()
 
 
+/** Normalize a family name for matching: lowercase, no underscores (so
+ *  `ace_step_1_5` matches `ace_step1_5` in either direction — the hub config
+ *  and the catalog/session constants spell ACE-Step differently). */
+function normalizeFamily(s: string): string {
+  return s.toLowerCase().replace(/_/g, '')
+}
+
+/** True when a system_prompts entry's `family` (string or array) matches the
+ *  request family (normalized comparison; any array member matches). */
+function entryFamilyMatches(entry: LlmSystemPromptEntry, family: string): boolean {
+  const want = normalizeFamily(family)
+  const fams = Array.isArray(entry.family) ? entry.family : [entry.family]
+  return fams.some((f) => typeof f === 'string' && normalizeFamily(f) === want)
+}
+
+/**
+ * Resolve the system prompt for an enhance request: the settings override
+ * (`settings.llm.systemPrompt`, non-empty) wins everything; else the first
+ * `repo.llm.system_prompts` entry whose `for` matches the request target
+ * (absent `for` = the plain enhance target) and whose `family` matches the
+ * request family; else the `family: 'default'` fallback — matched in two
+ * passes so a `lyric_gen` request never blanks out (first a default entry
+ * WITH a matching `for`, else the default entry WITHOUT `for`). Empty string
+ * → the `-sys` flag is omitted (existing behavior).
+ */
+export function resolveSystemPrompt(
+  family?: string,
+  target?: string,
+  hub?: HubConfig
+): string {
+  const h = hub ?? loadHubConfig()
+  const s = settings.get().llm ?? {}
+  if (typeof s.systemPrompt === 'string' && s.systemPrompt.trim() !== '') {
+    return s.systemPrompt
+  }
+  const entries = h.repo.llm?.system_prompts ?? []
+  const wantFamily = family?.trim()
+  if (wantFamily) {
+    const match = entries.find(
+      (e) =>
+        (target ? e.for === target : e.for === undefined) &&
+        entryFamilyMatches(e, wantFamily)
+    )
+    if (match) return match.role
+  }
+  // Fallback: the 'default' family entry. Two passes so a lyric_gen request
+  // never blanks out — first a default entry WITH a matching `for`, else the
+  // default entry WITHOUT `for`.
+  const defaults = entries.filter(
+    (e) => typeof e.family === 'string' && e.family === 'default'
+  )
+  const withFor = target
+    ? defaults.find((e) => e.for === target)
+    : undefined
+  if (withFor) return withFor.role
+  const plainDefault = defaults.find((e) => e.for === undefined)
+  if (plainDefault) return plainDefault.role
+  return ''
+}
+
 /**
  * Resolve the effective enhancer configuration: `hub.repo.llm.default` ⊕
  * `settings.llm` flat merge (settings wins; absent keys inherit). The default
@@ -62,7 +122,7 @@ const models = createModelsService()
  * provider → else the first `'llm'` catalog entry. Undefined when the catalog
  * has no `'llm'` entries at all (stale cache or an empty hub config).
  */
-export function effectiveLlm(): EffectiveLlm | undefined {
+export function effectiveLlm(opts?: { family?: string; target?: string }): EffectiveLlm | undefined {
   // The catalog cache is read fresh on every call — the enhance path must see
   // a just-refreshed catalog without a service-instance round trip.
   const entries = catalogEntriesForType('llm')
@@ -97,10 +157,7 @@ export function effectiveLlm(): EffectiveLlm | undefined {
   }
   if (!entry) entry = entries[0]
 
-  const systemPrompt =
-    typeof s.systemPrompt === 'string' && s.systemPrompt.trim() !== ''
-      ? s.systemPrompt
-      : (hub.repo.llm?.system_prompts?.['llm'] ?? '')
+  const systemPrompt = resolveSystemPrompt(opts?.family, opts?.target, hub)
 
   return {
     llmType: entry.diffusionType,
@@ -317,12 +374,15 @@ export function stopActiveEnhance(): void {
  * exit; combined with the `-n 512` cap and `llm:stop`, a hung enhance is
  * impossible without a genuinely stuck child, which the cancel path kills.
  */
-export async function enhancePrompt(prompt: string): Promise<{ text: string }> {
+export async function enhancePrompt(
+  prompt: string,
+  opts?: { family?: string; target?: string }
+): Promise<{ text: string }> {
   if (active) throw new Error('An enhancement is already running')
   const trimmed = prompt.trim()
   if (!trimmed) throw new Error('Prompt is empty')
 
-  const cfg = effectiveLlm()
+  const cfg = effectiveLlm(opts)
   if (!cfg) {
     throw new Error('No language model configured — download one in Settings → Language Models')
   }

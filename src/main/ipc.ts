@@ -292,9 +292,9 @@ function effectiveAceStepSampling(
   // The music descriptors are untyped JSON passthrough (mode: 'music_gen' is
   // outside the image SamplingDefaults union) — route through unknown for the
   // descriptor-record cast. The sampling.json descriptor key is 'ace_step_1_5'
-  // (the hub family NAME); callers pass the catalog family constant
-  // 'ace_step1_5' (no underscore) — accept BOTH spellings so the descriptor
-  // tier is never silently empty.
+  // (the hub family NAME). The caller constant is 'ace_step_1_5'; the legacy
+  // 'ace_step1_5' (no underscore) spelling is also accepted so pre-fix
+  // sessions/configs never silently hit an empty descriptor tier.
   const entry = (
     ((cfg.sampling[diffusionType] ?? cfg.sampling.ace_step_1_5 ?? {}) as unknown) as Record<string, { default?: unknown } | undefined>
   )
@@ -2739,10 +2739,28 @@ export function registerIpc(): void {
   // ---------- llm (prompt enhancer) ----------
   // One enhancement at a time (module state inside llm.ts); a second click on
   // the Enhance button routes through llm:stop (the Send→Stop pattern).
-  ipcMain.handle('llm:enhance', async (_e, prompt: string): Promise<LlmEnhanceResult> => {
-    const result = await enhancePrompt(typeof prompt === 'string' ? prompt : '')
-    return { text: result.text }
-  })
+  // Payload: { prompt, family?, target? } — family selects the hub
+  // system_prompts entry (the renderer sends the raw diffusionType; main
+  // normalizes), target discriminates ('lyric_gen' = the lyrics writer).
+  ipcMain.handle(
+    'llm:enhance',
+    async (
+      _e,
+      payload: { prompt?: unknown; family?: unknown; target?: unknown }
+    ): Promise<LlmEnhanceResult> => {
+      const prompt = typeof payload?.prompt === 'string' ? payload.prompt : ''
+      const family =
+        typeof payload?.family === 'string' && payload.family.trim() !== ''
+          ? payload.family.trim()
+          : undefined
+      const target =
+        typeof payload?.target === 'string' && payload.target.trim() !== ''
+          ? payload.target.trim()
+          : undefined
+      const result = await enhancePrompt(prompt, { family, target })
+      return { text: result.text }
+    }
+  )
 
   ipcMain.handle('llm:stop', (): void => {
     stopActiveEnhance()
@@ -2820,7 +2838,12 @@ export function registerIpc(): void {
     // (ensureSessionCompanionDownloads) keys on.
     const musicInputs: Partial<SessionInputs> = {
       model: req.model,
-      family: 'ace_step1_5',
+      // The hub family NAME (ace_step_1_5) — MUST match the catalog rows'
+      // diffusionType so family-scoped dest derivation and the installed
+      // short-circuit resolve the SAME slot the file lives in. The legacy
+      // 'ace_step1_5' spelling (no underscore) mis-keyed the download dest,
+      // which re-queued an already-installed GGUF as pending forever.
+      family: 'ace_step_1_5',
       ...(req.modelProvider ? { modelProvider: req.modelProvider } : {}),
       ...(req.diffusionName ? { diffusionName: req.diffusionName } : {})
     }
@@ -2852,7 +2875,7 @@ export function registerIpc(): void {
     //  inline the literal here to avoid a use-before-declaration.)
     const cfg = loadAllConfigs()
     const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
-    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling, detectedBackend)
+    const sampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling, detectedBackend)
     const route = aceStepRouteFor(sampling.task)
     // Resolve the audio channel paths (existence-checked; the composer only
     // sends existing paths, but a stale path must not spawn an opaque CLI fail).
@@ -2898,7 +2921,7 @@ export function registerIpc(): void {
       }
     }
     // The family constant for the pathFor resolution below.
-    const FAMILY = 'ace_step1_5'
+    const FAMILY = 'ace_step_1_5'
     // Resolve the self-contained GGUF through the family-scoped pathFor chain
     // with the expectUrl collision-hardening gate (family pinned for v1 — the
     // only music family; see plan Phase 6).
@@ -3038,7 +3061,7 @@ export function registerIpc(): void {
   ipcMain.handle('audio:preview', async (_e, req: AudioGenerationRequest): Promise<{ binary: string; args: string[]; command: string }> => {
     const cfg = loadAllConfigs()
     const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
-    const sampling = effectiveAceStepSampling('ace_step1_5', cfg, req.sampling, detectedBackend)
+    const sampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling, detectedBackend)
     const route = aceStepRouteFor(sampling.task)
     const audioInputPath =
       typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
@@ -3068,8 +3091,8 @@ export function registerIpc(): void {
       'diffusion',
       req.model,
       req.modelProvider,
-      'ace_step1_5',
-      expectUrlFor('diffusion', 'ace_step1_5', req.modelProvider, req.model)
+      'ace_step_1_5',
+      expectUrlFor('diffusion', 'ace_step_1_5', req.modelProvider, req.model)
     )
     const binary = findAudioCliBinary()
     if (!binary) throw new Error('Audio runtime is not installed.')
