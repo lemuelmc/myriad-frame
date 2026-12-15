@@ -2186,6 +2186,13 @@ function normalizeAceStepBool(v: unknown): boolean | null {
   return null
 }
 
+function normalizeAceStepBoolStrict(v: unknown): boolean | null {
+  if (typeof v === 'boolean') return v
+  if (v === 'true' || v === true) return true
+  if (v === 'false' || v === false) return false
+  return null
+}
+
 /** Normalize a raw value to a finite number | null (ANY finite number, incl 0
  *  — the numeric-zero guard tests != null explicitly, never truthiness). */
 function normalizeAceStepNum(v: unknown): number | null {
@@ -2314,7 +2321,7 @@ export function normalizeAceStepOverrides(
   // mem_saver's sampling.json default is the string 'none', which must never
   // surface as a boolean choice):
   if (p.memSaver !== undefined) set('memSaver', normalizeAceStepMemSaver(p.memSaver))
-  if (p.plannerPrefixBucketing !== undefined) set('plannerPrefixBucketing', normalizeAceStepBool(p.plannerPrefixBucketing))
+  if (p.plannerPrefixBucketing !== undefined) set('plannerPrefixBucketing', normalizeAceStepBoolStrict(p.plannerPrefixBucketing))
   // tri-state planner projection/decode keys ('none' ⇒ null):
   if (p.plannerFusedProjections !== undefined) set('plannerFusedProjections', normalizeAceStepTri(p.plannerFusedProjections))
   if (p.plannerF16Decode !== undefined) set('plannerF16Decode', normalizeAceStepTri(p.plannerF16Decode))

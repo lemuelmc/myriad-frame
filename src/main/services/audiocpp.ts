@@ -113,9 +113,11 @@ function eligible(route: string, optionKey: string): boolean {
 }
 
 /**
- * Build the audiocpp_cli argument list. The prompt / lyrics are quoted the
- * same way sdcli.ts's quotePrompt does (the logged command line must be
- * pasteable into a shell).
+ * Build the audiocpp_cli argument list. NO arg is pre-quoted for the spawn:
+ * `spawn()` passes the args directly to the child with no shell involved, so
+ * any quote characters embedded in a value would reach the CLI verbatim (the
+ * bool parser rejects `"true"` — quotes included). Pasteable-logged command
+ * lines are the logger's job: quoteArg() there adds quotes for display only.
  *
  * Full descriptor→flag emission (plans/ace-step-sampling-support.md Phase 3):
  * direct flags + `--request-option k=v` + `--session-option ace_step.k=v`,
@@ -126,7 +128,6 @@ function eligible(route: string, optionKey: string): boolean {
  * (cfg 7.0 extract, shift 3.0) live in the CLI, never in an app lookup (D1c).
  */
 export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
-  const quotePrompt = (s: string): string => `"${s.replace(/(["\\$`])/g, '\\$1')}"`
   const s: AceStepSamplingValues = req.sampling ?? {}
   const route = aceStepRouteFor(s.task)
   const args: string[] = [
@@ -135,7 +136,7 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
     '--task-route', route,
     '--model', paths.model,
     '--backend', paths.backend,
-    '--text', quotePrompt(req.prompt ?? '')
+    '--text', req.prompt ?? ''
   ]
   // Sampling-driven `--backend` override (sampling.json `backend` descriptor):
   // 'auto' = the app-side detection already baked into paths.backend (the
@@ -158,15 +159,15 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
     if (ok(v)) args.push(flag, render(v))
   }
   const pushReq = (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
-    if (ok(v)) args.push('--request-option', `${key}=${quotePrompt(render(v))}`)
+    if (ok(v)) args.push('--request-option', `${key}=${render(v)}`)
   }
   const pushSess = (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
-    if (ok(v)) args.push('--session-option', `ace_step.${key}=${quotePrompt(render(v))}`)
+    if (ok(v)) args.push('--session-option', `ace_step.${key}=${render(v)}`)
   }
 
   // Optional lyrics (singable words) — emitted only when non-empty.
   const lyrics = req.lyrics?.trim()
-  if (lyrics) args.push('--lyrics', quotePrompt(lyrics))
+  if (lyrics) args.push('--lyrics', lyrics)
 
   // ---------- source audio / timbre reference (virtual channel keys) ----------
   // text2music IGNORES source audio — never emit --audio even if a stale path
@@ -174,7 +175,7 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
   // route validation enforces the requirement before spawn; this is the
   // emission-side gate).
   if (route !== 'text2music' && str(req.audioInputPath)) {
-    args.push('--audio', quotePrompt(req.audioInputPath as string))
+    args.push('--audio', req.audioInputPath as string)
   }
   if (eligible(route, 'audioReference') && str(req.audioReferencePath)) {
     pushReq('reference_audio', req.audioReferencePath, str, (x) => x as string)
@@ -216,7 +217,7 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
   if (eligible(route, 'lmRepetitionPenalty')) pushReq('lm_repetition_penalty', s.lmRepetitionPenalty, num, (x) => String(x))
   if (eligible(route, 'audioCodes')) pushReq('audio_codes', s.audioCodes, str, (x) => x as string)
   if (eligible(route, 'plannerPrefixBucketing') && s.plannerPrefixBucketing != null) {
-    pushSess('planner_prefix_bucketing', s.plannerPrefixBucketing, (x) => x != null, (x) => (x === true ? 'true' : 'false'))
+    pushSess('planner_prefix_bucketing', s.plannerPrefixBucketing, (x) => x !== null && x !== 'none', (x) => (x === true ? 'true' : 'false'))
   }
   if (eligible(route, 'plannerFusedProjections')) {
     pushSess('planner_fused_projections', s.plannerFusedProjections, (x) => x != null, (x) => String(x))

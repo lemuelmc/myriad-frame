@@ -1253,7 +1253,11 @@
         {"name": "bf16", "label": "BF16"},
         {"name": "q8_0", "label": "Q8_0"}
       ]},
-      "planner_prefix_bucketing": {"show": true, "default": true},
+      "planner_prefix_bucketing": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
       "planner_fused_projections": {"show": true, "default": "none", "choices":[
         {"name": "none", "label": "None"},
         {"name": "false", "label": "False"},
