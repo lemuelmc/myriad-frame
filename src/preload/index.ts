@@ -9,6 +9,8 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AllConfigs,
   AudioGenerationRequest,
+  AudioRuntimeCheckResult,
+  AudioRuntimeVersionInfo,
   AudioStatusInfo,
   ChatMessage,
   ConfigUpdateStatus,
@@ -270,9 +272,23 @@ const api = {
   audioStatus: (): Promise<AudioStatusInfo> => ipcRenderer.invoke('audio:status'),
   /** Manual (re)install of the audio.cpp runtime; resolves the binary path. */
   audioInstallRuntime: (): Promise<string> => ipcRenderer.invoke('audio:installRuntime'),
+  /** All configured audio runtime versions (newest first) with install/download state. */
+  audioVersions: (): Promise<AudioRuntimeVersionInfo[]> => ipcRenderer.invoke('audio:versions'),
+  /**
+   * Download one audio runtime version for the given platform key. Resolves
+   * `true` on completion, `false` when Pause/Cancel aborted it (expected — the
+   * invoke never rejects for it; the renderer translates the sentinel).
+   */
+  audioDownload: (version: string, key: string): Promise<boolean> =>
+    ipcRenderer.invoke('audio:download', version, key),
+  /** Fetch the remote audio runtime config; writes the override when it differs. */
+  audioCheckUpdates: (): Promise<AudioRuntimeCheckResult> =>
+    ipcRenderer.invoke('audio:checkUpdates'),
+  /** Delete the audio runtime config override so the bundled config becomes active. */
+  audioResetConfig: (): Promise<void> => ipcRenderer.invoke('audio:resetConfig'),
   /** Pushed during a manual runtime install (the llm:progress pattern). */
-  onAudioProgress: (cb: (p: DownloadProgress) => void): void => {
-    ipcRenderer.on('audio:progress', (_e, p: DownloadProgress) => cb(p))
+  onAudioProgress: (cb: (p: { version: string } & DownloadProgress) => void): void => {
+    ipcRenderer.on('audio:progress', (_e, p: { version: string } & DownloadProgress) => cb(p))
   },
   /**
    * Start a text-to-music generation through the audio.cpp runtime. Dedicated

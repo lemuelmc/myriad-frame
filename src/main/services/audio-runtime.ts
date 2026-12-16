@@ -16,9 +16,12 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import extractZip from 'extract-zip'
+import type { AudioRuntimeVersionInfo, DownloadProgress } from '@shared/types'
 import { loadAudioRuntimeConfig } from './config'
 import { dataRoot } from './data'
 import { downloadFile } from './download'
+import { AUDIO_DOWNLOAD_PREFIX, getRuntimeState, runtimeInflight, trackRuntimeDownload } from './downloads'
+import { createSettingsService } from './settings'
 
 /**
  * Audio runtime service (plans/audio-cpp-text-to-music.md Phase 3): downloads
@@ -59,13 +62,91 @@ const binaryCandidates: string[] =
   process.platform === 'win32' ? ['audiocpp_cli.exe', 'audiocpp_cli'] : ['audiocpp_cli']
 
 /**
- * The newest release key from audio_runtime.json — parsed as
- * `major.minor.patch` semver numerically (0.10.0 outranks 0.9.8; the plain
- * string compare would get this wrong), lexicographic fallback for keys that
- * do not fit the numeric shape. Undefined when the config carries no releases
- * (or the file is missing — loadAudioRuntimeConfig throws, which the caller
- * treats as "no runtime available"). Superseded version dirs persist on disk
- * (the data/runtime/<version>/ convention — no pruning for v1).
+ * Parse an audio version key into a numeric triple + optional suffix.
+ * Accepted shapes: `major.minor[.patch]` (bare) and the same followed by a
+ * `-suffix` (e.g. `0.9.8-mr3-acemusic`). The suffix is an UPDATED variant of
+ * the base, so a suffixed key outranks the bare base and two suffixed keys
+ * compare suffix segments (split on `-`, numeric segments numerically, the
+ * rest lexicographically — e.g. `mr10 > mr3`). Returns `undefined` when the
+ * key does not fit the shape — callers rank unparseable keys BELOW every
+ * parseable one (a malformed key is not a newer release than a valid one).
+ */
+export function parseAudioVersion(key: string): { nums: [number, number, number]; suffix?: string } | undefined {
+  const m = key.match(/^(\d+)\.(\d+)(?:\.(\d+))?(?:-(.+))?$/)
+  if (!m) return undefined
+  return {
+    nums: [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)],
+    ...(m[4] !== undefined ? { suffix: m[4] } : {})
+  }
+}
+
+/**
+ * Compare two suffix strings segment-wise: split on `-`, compare segment by
+ * segment — numeric segments numerically, everything else lexicographically
+ * (so `mr10 > mr3`, `mr3-acemusic` vs `mr3-cpu` falls through to the segment
+ * text compare). Returns 1/0/-1.
+ */
+function compareSuffixes(a: string, b: string): number {
+  const sa = a.split('-')
+  const sb = b.split('-')
+  const len = Math.max(sa.length, sb.length)
+  for (let i = 0; i < len; i++) {
+    const x = sa[i]
+    const y = sb[i]
+    if (x === undefined) return -1
+    if (y === undefined) return 1
+    const xn = /^\d+$/.test(x)
+    const yn = /^\d+$/.test(y)
+    if (xn && yn) {
+      const nx = Number(x)
+      const ny = Number(y)
+      if (nx > ny) return 1
+      if (nx < ny) return -1
+      continue
+    }
+    if (xn !== yn) return xn ? 1 : -1 // numeric segment outranks text
+    if (x > y) return 1
+    if (x < y) return -1
+  }
+  return 0
+}
+
+/**
+ * Compare two audio version keys: returns >0 when `a` is newer than `b`.
+ * Unparseable keys rank BELOW every parseable one (mutual unparseable pairs
+ * compare lexicographically as a stable fallback); among parseable keys the
+ * numeric triple wins first, then a suffixed key outranks the bare base,
+ * then suffixes compare via `compareSuffixes()`.
+ */
+export function compareAudioVersions(a: string, b: string): number {
+  const pa = parseAudioVersion(a)
+  const pb = parseAudioVersion(b)
+  if (!pa || !pb) {
+    if (pa && !pb) return 1
+    if (!pa && pb) return -1
+    return a > b ? 1 : a < b ? -1 : 0
+  }
+  for (let i = 0; i < 3; i++) {
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] > pb.nums[i] ? 1 : -1
+  }
+  const hasA = pa.suffix !== undefined
+  const hasB = pb.suffix !== undefined
+  if (hasA !== hasB) return hasA ? 1 : -1
+  if (hasA && hasB) {
+    const c = compareSuffixes(pa.suffix as string, pb.suffix as string)
+    if (c !== 0) return c
+  }
+  return 0
+}
+
+/**
+ * The newest release key from audio_runtime.json — ranked with
+ * `compareAudioVersions()` (numeric semver, suffixed variants of the same
+ * base outranking the bare base, numeric-aware suffix segments, lexicographic
+ * fallback for keys that do not fit). Undefined when the config carries no
+ * releases (or the file is missing — loadAudioRuntimeConfig throws, which the
+ * caller treats as "no runtime available"). Superseded version dirs persist
+ * on disk (the data/runtime/<version>/ convention — no pruning for v1).
  */
 export function latestAudioVersion(): string | undefined {
   let releases: Record<string, Record<string, string>>
@@ -76,22 +157,7 @@ export function latestAudioVersion(): string | undefined {
   }
   const keys = Object.keys(releases)
   if (keys.length === 0) return undefined
-  const rank = (k: string): number[] | undefined => {
-    const m = k.match(/^(\d+)\.(\d+)(?:\.(\d+))?$/)
-    return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : undefined
-  }
-  const numeric = keys.filter((k) => rank(k) !== undefined)
-  if (numeric.length > 0) {
-    return numeric.reduce((a, b) => {
-      const ra = rank(a) as number[]
-      const rb = rank(b) as number[]
-      for (let i = 0; i < 3; i++) {
-        if (rb[i] !== ra[i]) return rb[i] > ra[i] ? b : a
-      }
-      return a
-    })
-  }
-  return keys.reduce((a, b) => (b > a ? b : a))
+  return keys.reduce((best, k) => (compareAudioVersions(k, best) > 0 ? k : best))
 }
 
 /**
@@ -164,44 +230,110 @@ export interface AudioRuntimeProgress {
   phase?: 'downloading' | 'extracting'
 }
 
-let inflight: Promise<string> | undefined
+const settingsService = createSettingsService()
 
 /**
- * Ensure the audiocpp_cli binary is installed for the given platform key.
+ * The SELECTED audio runtime version: the user's `settings.audioRuntimeVersion`
+ * when it still exists in the config, else the newest release (a stale
+ * selection after a config change falls back to the newest — same semantics as
+ * the runtime store getter). Undefined when the config carries no releases.
+ */
+export function selectedAudioVersion(): string | undefined {
+  let releases: Record<string, Record<string, string>>
+  try {
+    releases = loadAudioRuntimeConfig().releases ?? {}
+  } catch {
+    return undefined
+  }
+  const sel = settingsService.get().audioRuntimeVersion
+  if (sel && releases[sel]) return sel
+  return latestAudioVersion()
+}
+
+/**
+ * The audio runtime version list for the Settings section — semver-descending
+ * (`compareAudioVersions`, so `0.9.8-mr3-acemusic` outranks `0.9.8`), each
+ * row carrying installed + in-flight download state from the download manager.
+ */
+export function audioVersions(): AudioRuntimeVersionInfo[] {
+  let releases: Record<string, Record<string, string>>
+  try {
+    releases = loadAudioRuntimeConfig().releases ?? {}
+  } catch {
+    return []
+  }
+  return Object.keys(releases)
+    .sort((a, b) => compareAudioVersions(b, a))
+    .map((version) => {
+      const binary = findAudioCliBinary(version)
+      const st = getRuntimeState(`${AUDIO_DOWNLOAD_PREFIX}${version}`)
+      return {
+        version,
+        installed: binary !== undefined,
+        downloading: st.downloading,
+        downloadedBytes: st.progress.downloadedBytes,
+        totalBytes: st.progress.totalBytes,
+        binary
+      }
+    })
+}
+
+/**
+ * Ensure the audiocpp_cli binary is installed for the SELECTED version.
  * Returns the binary path. Binary found → return immediately (one cheap
  * existsSync on every launch). Otherwise downloads ALL archives for the key
  * (+ the `*_dep` cudart companion when published) as ONE cumulative progress
  * stream into the staged tmp dir (`fresh: true` — a lazy retry after a failed
  * extraction must never resume a stale partial), wipes + extracts into the
- * version dir, then deletes the archives and verifies the binary. A
- * module-level in-flight promise dedupes concurrent callers (the init
- * pipeline and a lazy generate retry can race) so the archives are never
- * downloaded twice. Throws on any failure — the caller decides fatality (the
- * init pipeline is non-fatal; the generate path surfaces the error).
+ * version dir, then deletes the archives and verifies the binary. In-flight
+ * state lives in the download manager (the `audio:<version>` namespace), so a
+ * second call for an in-flight version joins the same promise instead of
+ * starting a duplicate download (the runtime.ts runtimeInflight pattern).
+ * Throws on any failure — the caller decides fatality (the init pipeline is
+ * non-fatal; the generate path surfaces the error).
  */
 export async function ensureAudioRuntime(
   platformKey: string | undefined,
   onProgress?: (p: AudioRuntimeProgress) => void
 ): Promise<string> {
-  const existing = findAudioCliBinary()
-  if (existing) return existing
-  if (!inflight) {
-    inflight = installAudioRuntime(platformKey, onProgress).finally(() => {
-      inflight = undefined
-    })
+  const version = selectedAudioVersion()
+  if (version) {
+    const existing = findAudioCliBinary(version)
+    if (existing) return existing
   }
-  return inflight
+  if (!version) throw new Error('No audio runtime releases configured')
+  return downloadAudioRuntime(version, platformKey, onProgress)
 }
 
-async function installAudioRuntime(
+/**
+ * Download + extract one audio runtime version for a platform key. The
+ * version-parameterized form of the old `installAudioRuntime()` body:
+ * archives `key` + `key_dep` (URL-deduped), staged in data/tmp/audio/,
+ * cumulative progress, wipe+extract into data/bin/audio/<version>/, verify
+ * the binary, POSIX chmod/quarantine. In-flight downloads of the same version
+ * join via the manager map (Pause/Cancel parity with the sd-cli runtime).
+ */
+export async function downloadAudioRuntime(
+  version: string,
   platformKey: string | undefined,
   onProgress?: (p: AudioRuntimeProgress) => void
 ): Promise<string> {
   if (!platformKey) throw new Error('No audio runtime for this platform')
   const cfg = loadAudioRuntimeConfig()
-  const version = latestAudioVersion()
-  if (!version) throw new Error('No audio runtime releases configured')
-  const release = cfg.releases[version] ?? {}
+  const release = cfg.releases[version]
+  if (!release) throw new Error(`No audio runtime release ${version} configured`)
+
+  // Join an in-flight download of the same version (the manager's
+  // runtimeInflight dedupe — the runtime.ts pattern, audio-namespaced).
+  const mapKey = `${AUDIO_DOWNLOAD_PREFIX}${version}`
+  const existing = runtimeInflight(mapKey)
+  if (existing) {
+    await existing
+    const binary = findAudioCliBinary(version)
+    if (binary) return binary
+    throw new Error(`Audio runtime extracted but audiocpp_cli not found for ${version}`)
+  }
+
   // The main archive + the `*_dep` cudart companion (DLL dependencies that
   // must land in the SAME directory — the runtime.ts extraKeys pattern).
   // Defensive guard: a malformed config where `<key>_dep` resolves to the
@@ -218,24 +350,30 @@ async function installAudioRuntime(
   })
   if (deduped.length === 0) throw new Error(`No audio runtime build published for ${platformKey}`)
 
+  const handle = trackRuntimeDownload(mapKey, (p) =>
+    onProgress?.({ downloadedBytes: p.downloadedBytes, totalBytes: p.totalBytes, phase: p.phase })
+  )
+
   const tmp = tmpRoot()
   const destDir = audioVersionDir(version)
 
-  // 1. Download all archives into the staged tmp dir (fresh: a lazy retry
-  //    must never resume a stale partial).
-  mkdirSync(tmp, { recursive: true })
-  const sizes: number[] = []
-  for (const t of deduped) sizes.push(await headSizeOf(t.url))
-  const grandTotal = sizes.reduce((a, b) => a + b, 0) || 0
-  let done = 0
-  const archives: { path: string; kind: 'zip' | 'tar.gz' }[] = []
   try {
+    // 1. Download all archives into the staged tmp dir (fresh: a lazy retry
+    //    must never resume a stale partial).
+    mkdirSync(tmp, { recursive: true })
+    const sizes: number[] = []
+    for (const t of deduped) sizes.push(await headSizeOf(t.url))
+    const grandTotal = sizes.reduce((a, b) => a + b, 0) || 0
+    let done = 0
+    const archives: { path: string; kind: 'zip' | 'tar.gz' }[] = []
     for (let i = 0; i < deduped.length; i++) {
       const t = deduped[i]
       const kind = archiveKind(t.url)
       const archivePath = join(tmp, `audio-${version}-${t.key}.${kind === 'zip' ? 'zip' : 'tar.gz'}`)
+      const signal = handle.signalFor(t.url)
       await downloadFile(t.url, archivePath, {
         fresh: true,
+        signal,
         onProgress: (downloadedBytes, totalBytes) => {
           // Cumulative progress across the (up to two) archives: the bytes of
           // the finished archives plus the current one's position within its
@@ -244,7 +382,7 @@ async function installAudioRuntime(
           // known — otherwise fall back to the HEAD estimate proportionally).
           const slot = sizes[i] || totalBytes || 0
           const scaled = totalBytes > 0 ? Math.round((slot * downloadedBytes) / totalBytes) : downloadedBytes
-          onProgress?.({ downloadedBytes: done + scaled, totalBytes: grandTotal, phase: 'downloading' })
+          handle.report({ downloadedBytes: done + scaled, totalBytes: grandTotal, phase: 'downloading' })
         }
       })
       done += sizes[i] || 0
@@ -256,6 +394,7 @@ async function installAudioRuntime(
     //    archives land in the SAME directory (the cudart DLLs sit next to the
     //    binaries they support). Extraction progress is reported as the final
     //    100% with the `extracting` phase (mirrors the runtime service shape).
+    handle.report({ downloadedBytes: grandTotal, totalBytes: grandTotal, phase: 'extracting' })
     onProgress?.({ downloadedBytes: grandTotal, totalBytes: grandTotal, phase: 'extracting' })
     mkdirSync(destDir, { recursive: true })
     rmSync(destDir, { recursive: true, force: true })
@@ -284,7 +423,11 @@ async function installAudioRuntime(
         }
       }
     }
+    handle.finish(true)
     return binary
+  } catch (err) {
+    handle.finish(false)
+    throw err
   } finally {
     // 5. Cleanup: the staged archives are always removed, even when extraction
     //    failed (the next attempt re-downloads; the version dir is wiped first
@@ -332,14 +475,16 @@ export interface AudioRuntimeStatus {
 }
 
 /**
- * The audio runtime status for a platform key: the latest release key, whether
- * the audiocpp_cli binary is installed, and the resolved binary path when it
- * is. `platformKey` undefined → `installed: false` with no version (the
- * platform has no audio.cpp runtime — the music feature reports that).
+ * The audio runtime status for a platform key: the SELECTED release key
+ * (`settings.audioRuntimeVersion` ?? newest, clamped to a version present in
+ * the config), whether the audiocpp_cli binary is installed, and the resolved
+ * binary path when it is. `platformKey` undefined → `installed: false` with
+ * no version (the platform has no audio.cpp runtime — the music feature
+ * reports that).
  */
 export function audioStatus(platformKey?: string): AudioRuntimeStatus {
-  const version = latestAudioVersion()
-  const binary = findAudioCliBinary(version)
+  const version = selectedAudioVersion()
+  const binary = version ? findAudioCliBinary(version) : undefined
   return {
     version: platformKey ? version : undefined,
     installed: !!binary,

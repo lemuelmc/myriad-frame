@@ -41,7 +41,7 @@ const emit = defineEmits<{ close: [] }>()
 const appStore = useAppStore()
 const settingsStore = useSettingsStore() 
 
-type Section = 'appearance' | 'about' | 'release-notes' | 'models' | 'vae' | 'encoder' | 'vision' | 'tokenizer' | 'audio_encoder' | 'audio_vae' | 'latent_upscaler' | 'lora' | 'adetailer' | 'llm_models' | 'llm_inference' | 'sampling' | 'runtime' | 'performance' | 'downloads' | 'tokens' | 'logs' | 'upscaler' | 'accessibility' | 'application'
+type Section = 'appearance' | 'about' | 'release-notes' | 'models' | 'vae' | 'encoder' | 'vision' | 'tokenizer' | 'audio_encoder' | 'audio_vae' | 'latent_upscaler' | 'lora' | 'adetailer' | 'llm_models' | 'llm_inference' | 'sampling' | 'runtime' | 'audio_runtime' | 'performance' | 'downloads' | 'tokens' | 'logs' | 'upscaler' | 'accessibility' | 'application'
 const section = ref<Section>('appearance')  // default to appearance instead of 'about'
 
 const sections: { id: Section; label: string }[] = [
@@ -62,6 +62,7 @@ const sections: { id: Section; label: string }[] = [
   { id: 'sampling', label: 'Sampling' },
   { id: 'performance', label: 'Performance' },
   { id: 'runtime', label: 'Runtime' },
+  { id: 'audio_runtime', label: 'Audio Runtime' },
   { id: 'downloads', label: 'Downloads' },
   { id: 'upscaler', label: 'Upscaler' },
   { id: 'tokens', label: 'Tokens' },
@@ -1226,6 +1227,80 @@ async function resetRuntimeConfig(): Promise<void> {
     toast(`Reset failed: ${(err as Error).message}`, 'error')
   } finally {
     runtimeResetting.value = false
+  }
+}
+
+// ---------- audio runtime ----------
+const audioRuntimeKey = computed<string | undefined>(() => platform.value?.audioRuntimeKey)
+const selectedAudioVersion = computed(() => settingsStore.selectedAudioVersion)
+async function selectAudioVersion(v: string): Promise<void> {
+  await settingsStore.save({ audioRuntimeVersion: v })
+}
+async function downloadAudioRuntime(v: string): Promise<void> {
+  const key = audioRuntimeKey.value
+  if (!key) {
+    toast('Could not determine audio runtime platform key', 'error')
+    return
+  }
+  try {
+    await settingsStore.downloadAudioRuntime(v, key)
+    toast(`Audio runtime ${v} ready`, 'ok')
+  } catch (err) {
+    // A cancel/pause aborts the download; the store rethrows the
+    // DOWNLOAD_ABORTED_MESSAGE error for it — cancelAudioRuntime() already
+    // toasted it; not a failure.
+    if (!isAbortedDownload(err)) {
+      toast(`Audio runtime download failed: ${(err as Error).message}`, 'error')
+    }
+  }
+}
+async function cancelAudioRuntime(): Promise<void> {
+  const v = settingsStore.audioRuntimeDownloading?.version
+  if (!v) return
+  try {
+    // The audio: prefix namespaces the shared runtime download map.
+    await settingsStore.cancelDownload(`audio:${v}`)
+    toast('Audio runtime download canceled', 'ok')
+  } catch (err) {
+    toast(`Cancel failed: ${(err as Error).message}`, 'error')
+  }
+}
+
+// ---------- audio runtime config update check ----------
+const audioRuntimeChecking = ref(false)
+const audioRuntimeResetting = ref(false)
+async function checkAudioRuntimeUpdates(): Promise<void> {
+  audioRuntimeChecking.value = true
+  try {
+    const result = await settingsStore.checkAudioRuntimeUpdates()
+    if (result.updated) {
+      if (result.newVersions.length || result.removedVersions.length) {
+        let msg = 'Audio runtime config updated'
+        if (result.newVersions.length) msg += ` (new: ${result.newVersions.join(', ')})`
+        if (result.removedVersions.length) msg += ` (removed: ${result.removedVersions.join(', ')})`
+        toast(msg, 'ok')
+      } else {
+        // Content-only change (e.g. upstream fixed a download URL).
+        toast('Audio runtime config updated', 'ok')
+      }
+    } else {
+      toast('Audio runtime is up to date', 'ok')
+    }
+  } catch (err) {
+    toast(`Check failed: ${(err as Error).message}`, 'error')
+  } finally {
+    audioRuntimeChecking.value = false
+  }
+}
+async function resetAudioRuntimeConfig(): Promise<void> {
+  audioRuntimeResetting.value = true
+  try {
+    await settingsStore.resetAudioRuntimeConfig()
+    toast('Audio runtime config reset to bundled', 'ok')
+  } catch (err) {
+    toast(`Reset failed: ${(err as Error).message}`, 'error')
+  } finally {
+    audioRuntimeResetting.value = false
   }
 }
 function fmtBytes(n: number): string {
@@ -3047,6 +3122,92 @@ onMounted(async () => {
               <span class="mono">{{ 'data/runtime/<version>/' }}</span>.
             </p>
           </section>
+          <section v-if="section === 'audio_runtime'">
+            <div class="section-head">
+              <h3>Audio Runtime</h3>
+              <div class="row">
+                <button :disabled="audioRuntimeChecking" @click="checkAudioRuntimeUpdates()">
+                  {{ audioRuntimeChecking ? 'Checking…' : 'Check' }}
+                </button>
+                <button :disabled="audioRuntimeResetting" @click="resetAudioRuntimeConfig()">
+                  {{ audioRuntimeResetting ? 'Resetting…' : 'Reset' }}
+                </button>
+              </div>
+            </div>
+            <table class="kv">
+              <tbody>
+                <tr><td>Detected OS</td><td>{{ platform?.os ?? '—' }}</td></tr>
+                <tr><td>Detected GPU</td><td>{{ platform?.gpu ?? '—' }}<template v-if="platform?.gpuDetail"> ({{ platform.gpuDetail }})</template></td></tr>
+                <tr><td>Recommended runtime</td><td class="mono">{{ audioRuntimeKey }}</td></tr>
+                <tr><td>Install dir</td><td class="mono">{{ 'data/bin/audio/<version>/' }}</td></tr>
+              </tbody>
+            </table>
+
+            <h4>Versions</h4>
+            <ul class="file-list">
+              <li
+                v-for="v in settingsStore.audioRuntimeVersions"
+                :key="v.version"
+                :class="{ 'dl-item': settingsStore.audioRuntimeDownloading?.version === v.version }"
+              >
+                <template v-if="settingsStore.audioRuntimeDownloading?.version === v.version">
+                  <div class="dl-item-top">
+                    <span class="mono">v{{ v.version }}</span>
+                    <span v-if="v.installed" class="ok-tag">installed</span>
+                    <span v-else class="faint">not installed</span>
+                    <button
+                      class="set-default"
+                      :class="{ active: selectedAudioVersion === v.version }"
+                      :disabled="!v.installed"
+                      @click="selectAudioVersion(v.version)"
+                    >
+                      {{ selectedAudioVersion === v.version ? 'Selected' : 'Select' }}
+                    </button>
+                    <button
+                      class="dl-btn danger"
+                      :disabled="settingsStore.audioRuntimeDownloading?.phase === 'extracting'"
+                      :title="settingsStore.audioRuntimeDownloading?.phase === 'extracting' ? 'Extraction in progress' : 'Cancel audio runtime download'"
+                      @click="cancelAudioRuntime()"
+                    >
+                      {{ settingsStore.audioRuntimeDownloading?.phase === 'extracting' ? 'Extracting…' : 'Cancel' }}
+                    </button>
+                  </div>
+                  <DownloadProgress
+                    class="grow"
+                    :downloaded-bytes="settingsStore.audioRuntimeDownloading!.downloadedBytes"
+                    :total-bytes="settingsStore.audioRuntimeDownloading!.totalBytes"
+                    :phase="settingsStore.audioRuntimeDownloading!.phase"
+                  />
+                </template>
+                <template v-else>
+                  <span class="mono">v{{ v.version }}</span>
+                  <span v-if="v.installed" class="ok-tag">installed</span>
+                  <span v-else class="faint">not installed</span>
+                  <button
+                    v-if="!v.installed"
+                    class="dl-btn"
+                    :disabled="settingsStore.downloadsPaused || !audioRuntimeKey"
+                    :title="settingsStore.downloadsPaused ? 'Downloads are paused' : !audioRuntimeKey ? 'No runtime for this platform' : undefined"
+                    @click="downloadAudioRuntime(v.version)"
+                  >
+                    Download
+                  </button>
+                  <button
+                    class="set-default"
+                    :class="{ active: selectedAudioVersion === v.version }"
+                    :disabled="!v.installed"
+                    @click="selectAudioVersion(v.version)"
+                  >
+                    {{ selectedAudioVersion === v.version ? 'Selected' : 'Select' }}
+                  </button>
+                </template>
+              </li>
+            </ul>
+            <p class="faint">
+              The selected audio runtime powers text-to-music generation. Downloads are
+              stored under <span class="mono">{{ 'data/bin/audio/<version>/' }}</span>.
+            </p>
+          </section>
           <section v-if="section === 'downloads'">
             <div class="section-head">
               <h3>Downloads</h3>
@@ -3088,6 +3249,35 @@ onMounted(async () => {
                     @click="cancelRuntime()"
                   >
                     {{ settingsStore.runtimeDownloading?.phase === 'extracting' ? 'Extracting…' : 'Cancel' }}
+                  </button>
+                </li>
+              </ul>
+            </template>
+            <template v-if="settingsStore.downloadsAudioRuntime && settingsStore.downloadsAudioRuntime.version">
+              <ul class="file-list">
+                <li class="dl-entry">
+                  <div class="dl-item-top">
+                    <span class="mono">audio {{ settingsStore.downloadsAudioRuntime.version }}</span>
+                    <span v-if="settingsStore.downloadsAudioRuntime.installed" class="ok-tag">installed</span>
+                    <span v-else-if="settingsStore.downloadsAudioRuntime.downloading" class="status-tag status-downloading">
+                      {{ settingsStore.downloadsAudioRuntime.phase === 'extracting' ? 'extracting' : 'downloading' }}
+                    </span>
+                  </div>
+                  <DownloadProgress
+                    v-if="settingsStore.audioRuntimeDownloading?.version === settingsStore.downloadsAudioRuntime.version"
+                    class="grow"
+                    :downloaded-bytes="settingsStore.audioRuntimeDownloading!.downloadedBytes"
+                    :total-bytes="settingsStore.audioRuntimeDownloading!.totalBytes"
+                    :phase="settingsStore.audioRuntimeDownloading!.phase"
+                  />
+                  <button
+                    v-if="settingsStore.downloadsAudioRuntime.downloading && settingsStore.audioRuntimeDownloading?.version === settingsStore.downloadsAudioRuntime.version"
+                    class="dl-btn danger"
+                    :disabled="settingsStore.audioRuntimeDownloading?.phase === 'extracting'"
+                    :title="settingsStore.audioRuntimeDownloading?.phase === 'extracting' ? 'Extraction in progress' : 'Cancel audio runtime download'"
+                    @click="cancelAudioRuntime()"
+                  >
+                    {{ settingsStore.audioRuntimeDownloading?.phase === 'extracting' ? 'Extracting…' : 'Cancel' }}
                   </button>
                 </li>
               </ul>

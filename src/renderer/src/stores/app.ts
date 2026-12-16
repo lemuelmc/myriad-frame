@@ -43,7 +43,7 @@ export const useAppStore = defineStore('app', {
      * without double-toasting. No persistence — an unapplied update re-toasts
      * on every launch by design.
      */
-    notified: { hub: false, runtime: false } as Record<'hub' | 'runtime', boolean>,
+    notified: { hub: false, runtime: false, audioRuntime: false } as Record<'hub' | 'runtime' | 'audioRuntime', boolean>,
     /** In-memory dedupe for the app-version toast (reset every launch). */
     appNotified: false,
     about: null as {
@@ -86,11 +86,12 @@ export const useAppStore = defineStore('app', {
      */
     notifyUpdates(status: ConfigUpdateStatus | null): void {
       if (!status) return
-      const messages: Record<'hub' | 'runtime', string> = {
+      const messages: Record<'hub' | 'runtime' | 'audioRuntime', string> = {
         hub: 'New models available. Go to Settings → Models and click "Check" and "Refresh hub" to update the model catalog.',
-        runtime: 'New runtime available for downloads. Go to Settings → Runtime and click "Check" to update the catalog.'
+        runtime: 'New runtime available for downloads. Go to Settings → Runtime and click "Check" to update the catalog.',
+        audioRuntime: 'New audio runtime available for downloads. Go to Settings → Audio Runtime and click "Check" to update the catalog.'
       }
-      for (const key of ['hub', 'runtime'] as const) {
+      for (const key of ['hub', 'runtime', 'audioRuntime'] as const) {
         if (status[key] && !this.notified[key]) {
           this.notified[key] = true
           // 10 s TTL — these are action prompts, not confirmations.

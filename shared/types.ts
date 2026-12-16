@@ -1110,6 +1110,8 @@ export interface ConfigUpdateStatus {
   hub: boolean
   /** the remote runtime.json differs from the active one */
   runtime: boolean
+  /** the remote audio_runtime.json differs from the active one */
+  audioRuntime?: boolean
 }
 
 export interface AllConfigs {
@@ -1575,6 +1577,8 @@ export interface Session {
 export interface Settings {
   /** selected runtime version, e.g. "987" */
   runtimeVersion?: string
+  /** selected audio.cpp runtime version (e.g. "0.9.8"); null/absent = newest */
+  audioRuntimeVersion?: string
   /** diffusionType -> vae file name (default VAE) */
   defaultVae?: Record<string, string>
   /** diffusionType -> encoder file name (default text encoder) */
@@ -2515,6 +2519,30 @@ export interface RuntimeVersionInfo {
   binary?: string
 }
 
+/** Result of `audio:checkUpdates` (Settings → Audio Runtime → Check). */
+export interface AudioRuntimeCheckResult {
+  /** true when the remote config differed from the active one and was written */
+  updated: boolean
+  /** versions present in the remote config but not in the previous one */
+  newVersions: string[]
+  /** versions present in the previous config but not in the remote one */
+  removedVersions: string[]
+}
+
+/** Row shape for one audio.cpp runtime version in the Settings → Audio Runtime list. */
+export interface AudioRuntimeVersionInfo {
+  version: string
+  /** true if extracted and the audiocpp_cli binary is present */
+  installed: boolean
+  /** true if a download is currently in progress for this version */
+  downloading?: boolean
+  /** bytes downloaded so far (while downloading) */
+  downloadedBytes?: number
+  totalBytes?: number
+  /** absolute path to audiocpp_cli binary when installed */
+  binary?: string
+}
+
 export interface ModelFile {
   name: string
   size: number
@@ -2585,6 +2613,13 @@ export interface DownloadsListResult {
   models: DownloadEntry[]
   /** runtime row for the selected runtime version */
   runtime: {
+    version: string
+    installed: boolean
+    downloading: boolean
+    phase?: 'downloading' | 'extracting'
+  }
+  /** audio.cpp runtime row for the selected audio version (undefined when none) */
+  audioRuntime?: {
     version: string
     installed: boolean
     downloading: boolean

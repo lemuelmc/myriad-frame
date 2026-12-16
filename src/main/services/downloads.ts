@@ -90,6 +90,17 @@ export type RuntimeProgressBroadcaster = (p: {
   totalBytes: number
   phase?: RuntimePhase
 }) => void
+/**
+ * Progress payload for the audio.cpp runtime — same shape as the runtime
+ * broadcaster but pushed on `audio:progress` so the Settings row can key on
+ * the version (plan: audio-runtime-management §4).
+ */
+export type AudioProgressBroadcaster = (p: {
+  version: string
+  downloadedBytes: number
+  totalBytes: number
+  phase?: RuntimePhase
+}) => void
 
 /**
  * The source-aware model-download chokepoint signature — installed by
@@ -129,6 +140,7 @@ interface DownloadsState {
   lastProgress: Map<string, LastProgress>
   modelBroadcaster?: ModelProgressBroadcaster
   runtimeBroadcaster?: RuntimeProgressBroadcaster
+  audioBroadcaster?: AudioProgressBroadcaster
   /**
    * The source-aware model-download chokepoint used by startAllPending()
    * background retries. Lives ON the shared globalThis state (never a
@@ -153,7 +165,8 @@ const state: DownloadsState = (globalForDownloads.__myriadFrameDownloadsState ??
   runtimeMap: new Map<string, RuntimeInflight>(),
   changeSubscribers: new Set<ChangeCallback>(),
   lastProgress: new Map<string, LastProgress>(),
-  modelDownloadFn: undefined
+  modelDownloadFn: undefined,
+  audioBroadcaster: undefined
 })
 
 const settingsService = createSettingsService()
@@ -420,6 +433,17 @@ function notifyRuntimeProgress(version: string, p: { downloadedBytes: number; to
     const e = state.runtimeMap.get(version)
     if (!e) return
     state.runtimeBroadcaster?.({ version, downloadedBytes: e.progress.downloadedBytes, totalBytes: e.progress.totalBytes, phase: e.phase })
+  })
+}
+
+function notifyAudioProgress(version: string, p: { downloadedBytes: number; totalBytes: number; phase?: RuntimePhase }): void {
+  // Same trailing-send contract as notifyRuntimeProgress, on the
+  // `audio:progress` channel (throttle key `audio:<version>` — the version
+  // key already carries the `audio:` prefix in the map).
+  throttledSend(version, () => {
+    const e = state.runtimeMap.get(version)
+    if (!e) return
+    state.audioBroadcaster?.({ version: version.slice(AUDIO_DOWNLOAD_PREFIX.length), downloadedBytes: e.progress.downloadedBytes, totalBytes: e.progress.totalBytes, phase: e.phase })
   })
 }
 
@@ -1239,6 +1263,15 @@ async function downloadToTemp(
 }
 
 // ---------- runtime in-flight state (moved out of runtime.ts) ----------
+/**
+ * Namespace prefix for audio.cpp runtime versions in the shared runtimeMap:
+ * sd-cli runtime versions are plain numeric strings, audio versions are
+ * semver-ish — the `audio:` prefix keeps the two namespaces disjoint in one
+ * map (and in the `downloads:cancel` argument space: `audio:<version>` vs a
+ * bare sd-cli version vs a model URL).
+ */
+export const AUDIO_DOWNLOAD_PREFIX = 'audio:'
+
 export function trackRuntimeDownload(
   version: string,
   onProgress: (p: { downloadedBytes: number; totalBytes: number; phase?: RuntimePhase }) => void
@@ -1273,7 +1306,14 @@ export function trackRuntimeDownload(
         state.runtimeMap.set(version, { ...inflight, phase, progress })
       }
       onProgress(p)
-      notifyRuntimeProgress(version, p)
+      // Audio entries broadcast on `audio:progress` (version in the payload
+      // so the Settings row can key on it); sd-cli entries keep
+      // `runtime:progress`.
+      if (version.startsWith(AUDIO_DOWNLOAD_PREFIX)) {
+        notifyAudioProgress(version, p)
+      } else {
+        notifyRuntimeProgress(version, p)
+      }
     },
     finish(ok: boolean): void {
       resolveP()
@@ -1281,7 +1321,7 @@ export function trackRuntimeDownload(
       // Drop any pending trailing progress send: the in-flight entry is gone
       // (the broadcast closure would no-op) and the downloads:changed below
       // clears the bar — a late runtime:progress must not resurrect it.
-      cancelThrottled(`runtime:${version}`)
+      cancelThrottled(version.startsWith(AUDIO_DOWNLOAD_PREFIX) ? `audio:${version}` : `runtime:${version}`)
       // Broadcast on failure too: a cancelled/failed runtime download must
       // drop out of the Download-section row (and clear the live progress
       // bar) via downloads:changed immediately, not on the next list pull.
@@ -1344,10 +1384,14 @@ function abortAllRuntimeDownloads(): void {
 }
 
 function wipeRuntimeTempZips(version: string): void {
-  const rtTmp = join(tmpRoot(), 'runtime')
+  // Audio keys wipe data/tmp/audio with the `audio-<version>-` archive prefix;
+  // sd-cli keys keep the runtime dir + `sd-<version>-` prefix.
+  const isAudio = version.startsWith(AUDIO_DOWNLOAD_PREFIX)
+  const rtTmp = join(tmpRoot(), isAudio ? 'audio' : 'runtime')
+  const filePrefix = isAudio ? `audio-${version.slice(AUDIO_DOWNLOAD_PREFIX.length)}-` : `sd-${version}-`
   if (!existsSync(rtTmp)) return
   for (const f of readdirSync(rtTmp)) {
-    if (!f.startsWith(`sd-${version}-`)) continue
+    if (!f.startsWith(filePrefix)) continue
     // Best-effort: the zip that was just aborted is *delete-pending* until its
     // write stream closes (Windows), so unlinking it here throws EPERM. The
     // abort path in download.ts finishes that deletion once the stream closes;
@@ -1479,6 +1523,11 @@ export function setModelProgressBroadcaster(cb: ModelProgressBroadcaster): void 
 /** Install the callback that broadcasts `runtime:progress` to all windows. */
 export function setRuntimeProgressBroadcaster(cb: RuntimeProgressBroadcaster): void {
   state.runtimeBroadcaster = cb
+}
+
+/** Install the callback that broadcasts `audio:progress` to all windows. */
+export function setAudioProgressBroadcaster(cb: AudioProgressBroadcaster): void {
+  state.audioBroadcaster = cb
 }
 
 /**

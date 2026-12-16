@@ -1,6 +1,116 @@
 {
   "updatedOn": "2026-11-16 00:00:00",
   "releases": {
+    "1248": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1248-c48ce01/sd-master-c48ce01-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1247": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1247-bb5af6a/sd-master-bb5af6a-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1245": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1245-42c0a99/sd-master-42c0a99-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1244": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1244-40ed8c4/sd-master-40ed8c4-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1243": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1243-999f489/sd-master-999f489-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1242": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1242-627d257/sd-master-627d257-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1241": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1241-e751716/sd-master-e751716-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1240": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1240-798002c/sd-master-798002c-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1239": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1239-786ac39/sd-master-786ac39-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
+    "1238": {
+      "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/cudart-sd-bin-win-cu12-x64.zip",
+      "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-win-cuda12-x64.zip",
+      "windows_rocm": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-win-rocm-10.1.0-x64.zip",
+      "windows_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-win-cpu-x64.zip",
+      "windows_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-win-vulkan-x64.zip",
+      "macos_silicon": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-Darwin-macOS-26.7.3-arm64.zip",
+      "linux_amd": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-Linux-Ubuntu-24.04-x86_64-rocm-10.1.0.zip",
+      "linux_vulkan": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
+      "linux_cpu": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1238-7561dcc/sd-master-7561dcc-bin-Linux-Ubuntu-24.04-x86_64.zip"
+    },
     "1104": {
       "windows_cuda12_libraries": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1104-5dcfa79/cudart-sd-bin-win-cu12-x64.zip",
       "windows_cuda12": "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1104-5dcfa79/sd-master-5dcfa79-bin-win-cuda12-x64.zip",

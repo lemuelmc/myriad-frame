@@ -57,7 +57,8 @@
     { "name": "fibo_2_0", "label": "Fibo 2.0", "type": "text_to_image", "description": "Fast image generation with editing capability via FLUX.2 VAE" },
     { "name": "seedvr2", "label": "SeedVR2", "type": "video_upscaler", "description": "Video upscaling with spatial latent enhancement" },
     { "name": "pixart_sigma", "label": "PixArt Sigma", "type": "text_to_image", "description": "PixArt-Sigma DiT-based text-to-image model" },
-    { "name": "ace_step_1_5", "label": "ACE-Step 1.5", "type": "text_to_music", "description": "ACE-Step 1.5 music generation model" }
+    { "name": "ace_step_1_5", "label": "ACE-Step 1.5", "type": "text_to_music", "description": "ACE-Step 1.5 music generation model" },
+    { "name": "ace_music", "label": "ACE Music V1 Flash", "type": "text_to_music", "description": "ACE Music V1 Flash self-contained music generation model" }
   ],
   "llm_models": [
     { "name": "gemma_3_1b_it", "label": "Gemma 3 1B IT" }
@@ -1899,6 +1900,17 @@
           "encoder": {"from": "acestep_5hz_lm_4b"},
           "embedding": {"from": "qwen3_embedding_0_6b"}
         }
+      },
+      {
+        "provider": "audio_cpp",
+        "name": "audio_cpp_ace_music_v1_flash_gguf",
+        "label": "audio-cpp/ACE-Music-V1-Flash GGUF",
+        "description": "ACE Music V1 Flash self-contained GGUF quantizations for music generation",
+        "inference_type": "text_to_music",
+        "quant_type": "gguf",
+        "family": "ace_music",
+        "url": "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF",
+        "path": "/"
       }
     ]
   }

@@ -1522,15 +1522,151 @@ export function loadLlmRuntimeConfig(): LlmRuntimeConfig {
   return readJson<LlmRuntimeConfig>(join(getAppRoot(), 'llm_runtime.json'))
 }
 
+// ---------- audio_runtime.json override (data/audio_runtime.json) ----------
+
 /**
- * The bundled `configurations/audio_runtime.json`: audio.cpp release archives
- * per platform (the text-to-music runtime). Bundled file only — no override /
- * Check / Reset UI for v1 (the ffmpeg.json / llm_runtime.json contract).
- * Throws when missing — same loud-failure contract as `loadApplicationConfig()`
- * for a file that must always exist in the bundle.
+ * Validate one audio `releases` version map (version key -> platform key ->
+ * url). Rules (mirrors `validateRuntimeReleases` with one difference — audio
+ * version keys are semver-ish strings like '0.9.8' / '0.9.8-mr3-acemusic',
+ * NOT numeric, so the `/^\d+$/` check does not apply):
+ * - **non-empty** (an empty `{}` would break the version-list fallbacks)
+ * - every value is a non-empty, non-array object of string → string (url)
+ * - every url starts with `https://` (this config drives *binary* download
+ *   URLs — a plain `http://` url is a downgrade vector)
+ */
+function validateAudioRuntimeReleases(releases: Record<string, unknown>): string | undefined {
+  const versions = Object.keys(releases)
+  if (versions.length === 0) return 'audio runtime config must not be empty'
+  for (const version of versions) {
+    const entry = releases[version]
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `version ${version} must be an object`
+    }
+    const entryObj = entry as Record<string, unknown>
+    const keys = Object.keys(entryObj)
+    if (keys.length === 0) return `version ${version} must not be empty`
+    for (const key of keys) {
+      const url = entryObj[key]
+      if (typeof url !== 'string') {
+        return `version ${version} key "${key}" must map to a url string`
+      }
+      if (!url.startsWith('https://')) {
+        return `version ${version} key "${key}" url must start with https://`
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Validate a parsed audio runtime config's shape. Returns the first problem
+ * found, or `undefined` when the config is valid. Only the authoring shape
+ * `{ updatedOn, releases }` is accepted — audio has no legacy flat shape to
+ * migrate (the file is new), so there is deliberately no normalize step.
+ */
+export function validateAudioRuntimeConfig(cfg: unknown): string | undefined {
+  if (cfg === null || typeof cfg !== 'object' || Array.isArray(cfg)) {
+    return 'audio runtime config must be a JSON object'
+  }
+  const obj = cfg as Record<string, unknown>
+  if (typeof obj['updatedOn'] !== 'string' || obj['updatedOn'] === '') {
+    return 'audio runtime config "updatedOn" must be a non-empty string'
+  }
+  const releases = obj['releases']
+  if (releases === null || typeof releases !== 'object' || Array.isArray(releases)) {
+    return 'audio runtime config "releases" must be an object'
+  }
+  return validateAudioRuntimeReleases(releases as Record<string, unknown>)
+}
+
+/** Absolute path of the writable audio runtime config override. */
+function audioOverridePath(): string {
+  return join(dataRoot(), 'audio_runtime.json')
+}
+
+export type AudioRuntimeOverrideRead =
+  | { status: 'absent' }
+  | { status: 'ok'; cfg: AudioRuntimeConfig }
+  | { status: 'corrupt'; reason: string }
+
+/**
+ * Read + parse + shape-validate the audio runtime config override in one
+ * place, so `loadAudioRuntimeConfig()` and the update-check handler can never
+ * diverge:
+ * - no file → `absent`
+ * - parse or shape failure → `corrupt` (with the reason)
+ * - otherwise → `ok`
+ */
+export function readAudioRuntimeOverride(): AudioRuntimeOverrideRead {
+  const p = audioOverridePath()
+  if (!existsSync(p)) return { status: 'absent' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(p, 'utf-8'))
+  } catch (e) {
+    return { status: 'corrupt', reason: (e as Error).message }
+  }
+  const problem = validateAudioRuntimeConfig(parsed)
+  if (problem) return { status: 'corrupt', reason: problem }
+  return { status: 'ok', cfg: parsed as AudioRuntimeConfig }
+}
+
+/**
+ * The active audio runtime config: the writable override at
+ * `data/audio_runtime.json` when it exists and is valid, otherwise the
+ * bundled `configurations/audio_runtime.json`. A corrupt override (torn write
+ * or bad shape) is non-fatal: it logs a warning and falls back to the bundled
+ * config — same loud-failure→fallback contract as `loadRuntimeConfig()`.
  */
 export function loadAudioRuntimeConfig(): AudioRuntimeConfig {
+  const read = readAudioRuntimeOverride()
+  if (read.status === 'ok') return read.cfg
+  if (read.status === 'corrupt') {
+    console.warn(
+      `[config] audio_runtime.json override corrupted (${read.reason}); using the bundled config`
+    )
+  }
   return readJson<AudioRuntimeConfig>(join(getAppRoot(), 'audio_runtime.json'))
+}
+
+/**
+ * Write `cfg` to the audio override path `data/audio_runtime.json` — the same
+ * backup (timestamped `.bak`, collisions get `-1`, `-2`, …) + atomic
+ * temp-file-rename write as `saveRuntimeConfig()`.
+ */
+export function saveAudioRuntimeConfig(cfg: AudioRuntimeConfig): void {
+  const p = audioOverridePath()
+  if (existsSync(p)) {
+    const now = new Date()
+    const pad = (n: number): string => String(n).padStart(2, '0')
+    const stamp =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+      `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+    let bak = `${p}.${stamp}.bak`
+    for (let i = 1; existsSync(bak); i++) {
+      bak = `${p}.${stamp}-${i}.bak`
+    }
+    copyFileSync(p, bak)
+  }
+  const tmp = p + '.tmp'
+  mkdirSync(dirname(p), { recursive: true })
+  // Hygiene: clear a leftover temp file from a crash mid-write (it is never read).
+  rmSync(tmp, { force: true })
+  writeFileSync(tmp, JSON.stringify(cfg, null, 2))
+  // The old override is already backed up, so it can be removed outright;
+  // Windows renameSync does not overwrite an existing destination.
+  rmSync(p, { force: true })
+  renameSync(tmp, p)
+}
+
+/**
+ * Delete the audio runtime config override so the bundled
+ * `configurations/audio_runtime.json` becomes active again. No-op when no
+ * override exists. Never touches the `.bak` backups.
+ */
+export function resetAudioRuntimeConfig(): void {
+  const p = audioOverridePath()
+  if (existsSync(p)) rmSync(p, { force: true })
 }
 
 export function loadAllConfigs(): AllConfigs {

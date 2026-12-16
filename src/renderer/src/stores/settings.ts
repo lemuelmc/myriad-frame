@@ -8,6 +8,8 @@
 import { defineStore } from 'pinia'
 import { watch } from 'vue'
 import type {
+  AudioRuntimeCheckResult,
+  AudioRuntimeVersionInfo,
   DownloadEntry,
   DownloadProgress,
   DownloadsListResult,
@@ -70,6 +72,10 @@ export const useSettingsStore = defineStore('settings', {
     theme: 'default' as ThemeKey,
     runtimeVersions: [] as RuntimeVersionInfo[],
     runtimeDownloading: null as RuntimeDownloadState | null,
+    /** Configured audio.cpp runtime versions (newest first) + install state. */
+    audioRuntimeVersions: [] as AudioRuntimeVersionInfo[],
+    /** Live progress of an audio runtime download (audio:progress pushes). */
+    audioRuntimeDownloading: null as RuntimeDownloadState | null,
     modelDownloads: {} as Record<string, ModelDownloadState>,
     modelLists: {} as Record<ModelType, ModelFile[]>,
     /** Persisted model-download registry (status only; live progress is in modelDownloads). */
@@ -84,6 +90,13 @@ export const useSettingsStore = defineStore('settings', {
       phase?: 'downloading' | 'extracting'
       progress?: { downloadedBytes: number; totalBytes: number }
     } | null,
+    /** Audio runtime row from the last `downloads:list` / `downloads:changed` payload. */
+    downloadsAudioRuntime: null as {
+      version: string
+      installed: boolean
+      downloading: boolean
+      phase?: 'downloading' | 'extracting'
+    } | null,
     /** llama.cpp runtime + default-model status (Settings → Language Models). */
     llmStatus: null as LlmStatusInfo | null,
     /** Live progress of a manual LLM runtime install (llm:progress pushes). */
@@ -96,6 +109,9 @@ export const useSettingsStore = defineStore('settings', {
   getters: {
     selectedVersion(): string | null {
       return this.settings.runtimeVersion ?? this.runtimeVersions[0]?.version ?? null
+    },
+    selectedAudioVersion(): string | null {
+      return this.settings.audioRuntimeVersion ?? this.audioRuntimeVersions[0]?.version ?? null
     },
     performance(): PerformanceSettings {
       // Merge saved overrides onto the defaults so the UI always has a value.
@@ -117,6 +133,7 @@ export const useSettingsStore = defineStore('settings', {
         this.pendingDownloads.some((e) => e.status === 'downloading') ||
         Object.keys(this.modelDownloads).length > 0 ||
         this.runtimeDownloading !== null ||
+        this.audioRuntimeDownloading !== null ||
         this.llmRuntimeProgress !== null
       )
     },
@@ -126,6 +143,7 @@ export const useSettingsStore = defineStore('settings', {
       let n = this.pendingDownloads.filter((e) => e.status === 'downloading').length
       n += Object.keys(this.modelDownloads).length
       if (this.runtimeDownloading !== null) n += 1
+      if (this.audioRuntimeDownloading !== null) n += 1
       if (this.llmRuntimeProgress !== null) n += 1
       return n
     }
@@ -136,6 +154,7 @@ export const useSettingsStore = defineStore('settings', {
       this.fontSize = (this.settings.fontSize ?? 'medium') as 'small' | 'medium' | 'large' | 'extra-large'
       this.iconSize = (this.settings.iconSize ?? 'medium') as 'small' | 'medium' | 'large' | 'extra-large'
       await this.loadRuntimeVersions()
+      await this.loadAudioRuntimeVersions()
       try {
         const list = await window.api.downloadsList()
         this.applyDownloadsList(list)
@@ -164,6 +183,18 @@ export const useSettingsStore = defineStore('settings', {
       // "extracting" 100% state stays pinned forever.
       if (!list.runtime.downloading) {
         this.runtimeDownloading = null
+      }
+      // Audio runtime row (may be undefined before the config has any version).
+      this.downloadsAudioRuntime = list.audioRuntime
+        ? {
+            version: list.audioRuntime.version,
+            installed: list.audioRuntime.installed,
+            downloading: list.audioRuntime.downloading,
+            phase: list.audioRuntime.phase
+          }
+        : null
+      if (!list.audioRuntime?.downloading) {
+        this.audioRuntimeDownloading = null
       }
       const known = new Set(list.models.map((e) => e.url))
       for (const key of Object.keys(this.modelDownloads)) {
@@ -221,6 +252,75 @@ export const useSettingsStore = defineStore('settings', {
     },
     async loadRuntimeVersions() {
       this.runtimeVersions = await window.api.runtimeVersions()
+    },
+    async loadAudioRuntimeVersions() {
+      this.audioRuntimeVersions = await window.api.audioVersions()
+    },
+    /**
+     * Shared post-change refresh for the Audio Runtime Check and Reset:
+     * re-pull the audio version list and the app configs, and clear a
+     * stale audioRuntimeVersion that no longer exists (the `??` fallbacks in
+     * the selectedAudioVersion getter and the main-process selection then
+     * resolve to the newest version, matching fresh-install behavior).
+     */
+    async refreshAudioRuntimeConfig(): Promise<void> {
+      await this.loadAudioRuntimeVersions()
+      await useAppStore().loadConfigs()
+      const versions = new Set(this.audioRuntimeVersions.map((v) => v.version))
+      if (
+        this.settings.audioRuntimeVersion !== undefined &&
+        !versions.has(this.settings.audioRuntimeVersion)
+      ) {
+        // `save({ audioRuntimeVersion: undefined })` drops the key from the
+        // persisted JSON (JSON.stringify omits undefined), so the ?? fallbacks
+        // resolve to the newest version. Do NOT pin a specific version.
+        await this.save({ audioRuntimeVersion: undefined })
+      }
+      try {
+        this.applyDownloadsList(await window.api.downloadsList())
+      } catch {
+        /* registry unavailable */
+      }
+    },
+    /**
+     * Fetch the remote audio runtime config and apply it (the refresh runs
+     * after main has committed the override; on failure log and continue so
+     * the UI still toasts the real check result).
+     */
+    async checkAudioRuntimeUpdates(): Promise<AudioRuntimeCheckResult> {
+      const result = await window.api.audioCheckUpdates()
+      try {
+        await this.refreshAudioRuntimeConfig()
+      } catch (e) {
+        console.warn('[settings] audio runtime config refresh failed:', (e as Error).message)
+      }
+      return result
+    },
+    /** Delete the override so the bundled audio runtime config becomes active. */
+    async resetAudioRuntimeConfig(): Promise<void> {
+      await window.api.audioResetConfig()
+      try {
+        await this.refreshAudioRuntimeConfig()
+      } catch (e) {
+        // The reset itself succeeded; a stale list self-heals when Settings
+        // is reopened.
+        console.warn('[settings] audio runtime config refresh failed:', (e as Error).message)
+      }
+    },
+    /**
+     * Download one audio runtime version for the given platform key. Mirrors
+     * downloadRuntime(): the `false` abort sentinel becomes a
+     * DOWNLOAD_ABORTED_MESSAGE throw so awaiters keep filtering it.
+     */
+    async downloadAudioRuntime(version: string, key: string) {
+      this.audioRuntimeDownloading = { version, downloadedBytes: 0, totalBytes: 0 }
+      try {
+        const ok = await window.api.audioDownload(version, key)
+        if (!ok) throw new Error(DOWNLOAD_ABORTED_MESSAGE)
+      } finally {
+        this.audioRuntimeDownloading = null
+        await this.loadAudioRuntimeVersions()
+      }
     },
     /**
      * Shared post-change refresh for Check and Reset: re-pull the versions

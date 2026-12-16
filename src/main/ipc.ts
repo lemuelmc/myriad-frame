@@ -27,6 +27,7 @@ import type {
   HubCatalog,
   HubCheckResult,
   HubConfig,
+  AudioRuntimeCheckResult,
   AudioStatusInfo,
   LlmEnhanceResult,
   LlmStatusInfo,
@@ -58,8 +59,10 @@ import {
   loadAllConfigs,
   loadApplicationConfig,
   loadHubConfig,
+  resetAudioRuntimeConfig,
   resetHubConfig,
   resetRuntimeConfig,
+  saveAudioRuntimeConfig,
   saveHubConfig,
   saveRuntimeConfig
 } from './services/config'
@@ -82,7 +85,15 @@ import { createSettingsService } from './services/settings'
 import { convertToMp4, ensureFfmpeg, extractFrames } from './services/ffmpeg'
 import { defaultModelInstalled, enhancePrompt, stopActiveEnhance } from './services/llm'
 import { ensureLlmRuntime, llmStatus } from './services/llm-runtime'
-import { audioStatus, ensureAudioRuntime, findAudioCliBinary } from './services/audio-runtime'
+import {
+  audioVersions,
+  audioStatus,
+  compareAudioVersions,
+  downloadAudioRuntime,
+  ensureAudioRuntime,
+  findAudioCliBinary,
+  selectedAudioVersion
+} from './services/audio-runtime'
 import {
   aceStepRouteFor,
   audioBackendFor,
@@ -97,14 +108,16 @@ import { buildArgs, createSdCliService, newOutputPath } from './services/sdcli'
 import { normalizeTileSize, runUpscale, upscaleOutputPath } from './services/upscaler'
 import { sourceNames } from './services/sources'
 import { addToken, deleteToken, exportTokens, importTokens, listTokens, updateToken } from './services/tokens'
-import { checkHubConfig, checkRuntimeConfig, getConfigUpdateStatus } from './services/updates'
+import { checkAudioRuntimeConfig, checkHubConfig, checkRuntimeConfig, getConfigUpdateStatus } from './services/updates'
 import {
+  AUDIO_DOWNLOAD_PREFIX,
   cancelDownload,
   getRuntimeState,
   listModels,
   listRuntimeVersion,
   onChange,
   isPaused,
+  setAudioProgressBroadcaster,
   setModelProgressBroadcaster,
   setPaused,
   setRuntimeProgressBroadcaster
@@ -604,6 +617,11 @@ export function registerIpc(): void {
       win.webContents.send('runtime:progress', { version: p.version, downloadedBytes: p.downloadedBytes, totalBytes: p.totalBytes, phase: p.phase })
     }
   })
+  setAudioProgressBroadcaster((p) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      win.webContents.send('audio:progress', { version: p.version, downloadedBytes: p.downloadedBytes, totalBytes: p.totalBytes, phase: p.phase })
+    }
+  })
   // Any registry/state mutation from any call site is surfaced live to the
   // renderer via `downloads:changed` (the full list, so no follow-up invoke).
   onChange((list) => {
@@ -617,6 +635,8 @@ export function registerIpc(): void {
     const list = listModels()
     const version = settings.get().runtimeVersion ?? listRuntimeVersion() ?? ''
     const rstate = getRuntimeState(version)
+    const audioVersion = selectedAudioVersion() ?? ''
+    const audioState = getRuntimeState(`${AUDIO_DOWNLOAD_PREFIX}${audioVersion}`)
     return {
       models: list,
       runtime: {
@@ -625,6 +645,14 @@ export function registerIpc(): void {
         downloading: rstate.downloading,
         phase: rstate.phase
       },
+      audioRuntime: audioVersion
+        ? {
+            version: audioVersion,
+            installed: findAudioCliBinary(audioVersion) !== undefined,
+            downloading: audioState.downloading,
+            phase: audioState.phase
+          }
+        : undefined,
       paused: isPaused()
     }
   })
@@ -2794,7 +2822,9 @@ export function registerIpc(): void {
 
   // ---------- audio (text-to-music) ----------
   // Runtime status/install — the llm:status / llm:installRuntime pattern
-  // (audio-runtime.ts, plans/audio-cpp-text-to-music.md Phase 4b).
+  // (audio-runtime.ts, plans/audio-cpp-text-to-music.md Phase 4b). Status and
+  // install both resolve through the SELECTED version
+  // (settings.audioRuntimeVersion ?? newest, clamped to a config version).
   ipcMain.handle('audio:status', (): AudioStatusInfo => {
     const platformKey = getInitState().platform?.audioRuntimeKey
     const st = audioStatus(platformKey)
@@ -2805,8 +2835,70 @@ export function registerIpc(): void {
     }
   })
 
-  // Manual (re)install of the audio.cpp runtime — awaits ensureAudioRuntime
-  // and streams audio:progress to all windows (the llm:installRuntime pattern).
+  // Version list for the Settings → Audio Runtime section — semver-descending
+  // (compareAudioVersions), each row with installed + in-flight state.
+  ipcMain.handle('audio:versions', () => audioVersions())
+
+  // Manual download of one audio runtime version for the platform key. The
+  // manager broadcasts `audio:progress`; the handler passes a no-op callback.
+  // Resolves `true` on completion, `false` when Pause/Cancel aborts (the
+  // DownloadAbortError sentinel — same contract as runtime:download).
+  ipcMain.handle(
+    'audio:download',
+    async (_e, version: string, key: string): Promise<boolean> => {
+      try {
+        await downloadAudioRuntime(version, key, () => {})
+        return true
+      } catch (err) {
+        if (isDownloadAbortError(err)) return false
+        throw err
+      }
+    }
+  )
+
+  ipcMain.handle('audio:checkUpdates', async (): Promise<AudioRuntimeCheckResult> => {
+    // Fetch + validate + key-order-stable compare live in the shared helper
+    // (also used by the launch-time update check); this handler adds the
+    // apply step: back up + write the override, then diff the version keys
+    // (semver-descending — audio version keys are semver-ish, not numeric).
+    const { changed, remote, current } = await checkAudioRuntimeConfig()
+    if (!changed) {
+      console.log(`[audio:checkUpdates] Success: no update needed — audio runtime config is up to date`)
+      return { updated: false, newVersions: [], removedVersions: [] }
+    }
+
+    // Backs up the previous override (timestamped .bak) and writes atomically.
+    saveAudioRuntimeConfig(remote)
+
+    const remoteKeys = new Set(Object.keys(remote.releases))
+    const currentKeys = new Set(Object.keys(current.releases))
+    const sortDesc = (a: string, b: string): number => compareAudioVersions(b, a)
+    console.log(
+      `[audio:checkUpdates] Success: audio runtime config updated — new: ${[...remoteKeys]
+        .filter((v) => !currentKeys.has(v))
+        .sort(sortDesc)
+        .join(', ') || '(none)'}; removed: ${[...currentKeys]
+        .filter((v) => !remoteKeys.has(v))
+        .sort(sortDesc)
+        .join(', ') || '(none)'}`
+    )
+    return {
+      updated: true,
+      newVersions: [...remoteKeys].filter((v) => !currentKeys.has(v)).sort(sortDesc),
+      removedVersions: [...currentKeys].filter((v) => !remoteKeys.has(v)).sort(sortDesc)
+    }
+  })
+
+  ipcMain.handle('audio:resetConfig', (): void => {
+    // Deletes the data/audio_runtime.json override (no-op when absent) so the
+    // bundled configurations/audio_runtime.json becomes active again. Never
+    // touches the .bak backups.
+    resetAudioRuntimeConfig()
+  })
+
+  // Manual (re)install of the SELECTED audio.cpp runtime — awaits
+  // ensureAudioRuntime and streams audio:progress to all windows (the
+  // llm:installRuntime pattern).
   ipcMain.handle('audio:installRuntime', async (): Promise<string> => {
     const platformKey = getInitState().platform?.audioRuntimeKey
     return ensureAudioRuntime(platformKey, (p) => {

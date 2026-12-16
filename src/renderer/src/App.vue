@@ -93,6 +93,15 @@ onMounted(async () => {
       phase: p.phase
     }
   })
+  // Audio runtime download progress (audio:progress carries the version).
+  window.api.onAudioProgress((p) => {
+    settingsStore.audioRuntimeDownloading = {
+      version: p.version,
+      downloadedBytes: p.downloadedBytes,
+      totalBytes: p.totalBytes,
+      phase: p.phase
+    }
+  })
   window.api.onModelsProgress((p) => {
     settingsStore.modelDownloads[`${p.type}:${p.url}`] = p
   })

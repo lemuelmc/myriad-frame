@@ -1297,6 +1297,7 @@
         {"name": "bf16", "label": "BF16"},
         {"name": "q8_0", "label": "Q8_0"}
       ]}
-    }
+    },
+    "ace_music": {}
   }
 }
