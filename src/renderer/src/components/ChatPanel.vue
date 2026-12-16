@@ -3285,6 +3285,9 @@ function fmtBytes(n: number): string {
             @dragleave="onDragLeave($event)"
             @drop="onDrop($event)"
           ></textarea>
+        </div>
+
+        <div class="composer-tools">
           <button class="gen-btn" :class="{ stop: busy }" :disabled="!busy && !canGeneratePrompt" @click="busy ? stop() : sendOrGenerate()">
             <svg v-if="!busy" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
               <path d="M8 5v14l11-7z" />
@@ -3308,9 +3311,6 @@ function fmtBytes(n: number): string {
             </svg>
             Preview
           </button>
-        </div>
-
-        <div class="composer-tools">
           <button
             v-if="allowInput"
             class="icon"
@@ -4278,12 +4278,13 @@ function fmtBytes(n: number): string {
 .gen-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 9px 18px;
+  gap: 4px;
+  padding: 5px 10px;
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
   font-weight: 600;
+  font-size: 12px;
   border-radius: 999px;
   overflow: hidden;
 }
