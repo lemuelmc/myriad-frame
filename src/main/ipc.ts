@@ -758,15 +758,19 @@ export function registerIpc(): void {
   ipcMain.handle('app:saveImage', async (_e, imagePath: string): Promise<string | null> => {
     if (!existsSync(imagePath)) return null
     const win = BrowserWindow.getFocusedWindow?.() ?? BrowserWindow.getAllWindows()[0]
-    // vid_gen outputs are Motion-JPEG .avi containers — the save filter
-    // follows the file (the other containers cover other runtime builds).
+    // vid_gen outputs are Motion-JPEG .avi containers and generated music
+    // artifacts are .wav — the save filter follows the file (the other
+    // containers cover other runtime builds).
     const isVideo = /\.(mp4|avi|webm|mov)$/i.test(imagePath)
+    const isAudio = /\.(wav|mp3|ogg|oga|flac|aac|m4a|opus|wma|aiff|aif|amr|weba)$/i.test(imagePath)
     const res = await dialog.showSaveDialog(win, {
-      title: isVideo ? 'Save Video' : 'Save Image',
+      title: isVideo ? 'Save Video' : isAudio ? 'Save Audio' : 'Save Image',
       defaultPath: basename(imagePath),
       filters: isVideo
         ? [{ name: 'Videos', extensions: ['mp4', 'avi', 'webm', 'mov'] }]
-        : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+        : isAudio
+          ? [{ name: 'Audio', extensions: ['wav', 'mp3', 'ogg', 'oga', 'flac', 'aac', 'm4a', 'opus', 'wma', 'aiff', 'aif', 'amr', 'weba'] }]
+          : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
       buttonLabel: 'Save'
     })
     if (res.canceled || res.filePath === '') return null

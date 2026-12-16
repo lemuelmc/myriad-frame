@@ -3036,15 +3036,16 @@ function fmtBytes(n: number): string {
             </div>
             <div v-else-if="m.image" class="image-wrap">
               <!-- Music artifacts (.wav) render through the <audio controls>
-                   branch of ImageFromPath — no lightbox (clickable off), no
-                   image-only hover actions (save / upscale / use as input /
-                   use as reference): a track is neither an image channel input
-                   nor an upscalable picture. -->
+                   branch of ImageFromPath — no lightbox (clickable off) and no
+                   image-only hover actions (upscale / use as input / use as
+                   reference): a track is neither an image channel input nor an
+                   upscalable picture. Audio DOES get a save-as action so the
+                   user can keep the generated track. -->
               <ImageFromPath :path="m.image.path" alt="generated image" :max="480" :clickable="!isAudioFile(m.image.path)" :duration-ms="m.image.durationMs" />
-              <div v-if="!isAudioFile(m.image.path)" class="image-actions">
+              <div class="image-actions">
                 <button
                   class="icon save-image"
-                  title="Save image as…"
+                  :title="isAudioFile(m.image.path) ? 'Save audio as…' : 'Save image as…'"
                   @click="saveImageAs(m.image.path)"
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -3054,7 +3055,7 @@ function fmtBytes(n: number): string {
                   </svg>
                 </button>
                 <button
-                  v-if="upscaleAllowedForPath(m.image.path)"
+                  v-if="upscaleAllowedForPath(m.image.path) && !isAudioFile(m.image.path)"
                   class="icon upscale-image"
                   title="Upscale image…"
                   @click="upscalerStore.openDialog(m.image.path)"
@@ -4118,6 +4119,19 @@ function fmtBytes(n: number): string {
   right: 8px;
   display: inline-flex;
   gap: 8px;
+}
+
+/* Audio preview: the native <audio controls> chrome packs its volume /
+   overflow (⋮) buttons into the player's right edge, which the absolutely
+   positioned hover-action row would cover. Reserve extra height below the
+   player (padding-bottom) and drop the action row into that reserved strip
+   so the two never overlap. */
+.image-wrap:has(.chat-audio) {
+  padding-bottom: 40px;
+}
+.image-wrap:has(.chat-audio) .image-actions {
+  top: auto;
+  bottom: 5px;
 }
 .save-image,
 .upscale-image,
