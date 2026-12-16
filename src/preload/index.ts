@@ -92,7 +92,7 @@ const api = {
   resizeSave: (req: ResizeSaveRequest): Promise<ResizeSaveResult> =>
     ipcRenderer.invoke('resize:save', req),
   /** Resolves the absolute saved file path, or null when canceled/failed. */
-  saveImage: (p: string): Promise<string | null> => ipcRenderer.invoke('app:saveImage', p),
+  saveMediaFile: (p: string): Promise<string | null> => ipcRenderer.invoke('app:saveMediaFile', p),
   /** Reveal the file in the OS file manager (selects the file). */
   showInFolder: (p: string): Promise<boolean> => ipcRenderer.invoke('app:showInFolder', p),
   /** Open the file with the OS default application (e.g. the .avi video player). */

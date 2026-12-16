@@ -755,7 +755,7 @@ export function registerIpc(): void {
     return `data:${mime};base64,${buf.toString('base64')}`
   })
 
-  ipcMain.handle('app:saveImage', async (_e, imagePath: string): Promise<string | null> => {
+  ipcMain.handle('app:saveMediaFile', async (_e, imagePath: string): Promise<string | null> => {
     if (!existsSync(imagePath)) return null
     const win = BrowserWindow.getFocusedWindow?.() ?? BrowserWindow.getAllWindows()[0]
     // vid_gen outputs are Motion-JPEG .avi containers and generated music

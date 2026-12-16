@@ -7,7 +7,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useUpscalerStore } from '../stores/upscaler'
-import { saveImageAs } from '../saveImage'
+import { saveMediaFileAs } from '../saveMediaFile'
 
 const store = useUpscalerStore()
 
@@ -145,7 +145,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="compare-actions">
           <button class="btn" @click="store.close()">Close</button>
-          <button class="btn primary" :disabled="!afterSrc" @click="saveImageAs(store.resultPath!)">
+          <button class="btn primary" :disabled="!afterSrc" @click="saveMediaFileAs(store.resultPath!)">
             Save as…
           </button>
         </div>

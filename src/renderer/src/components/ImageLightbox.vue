@@ -8,7 +8,7 @@ License: Apache License 2.0 — permissive; allows use, modification, and distri
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useLightboxStore } from '../stores/lightbox'
 import { useUpscalerStore } from '../stores/upscaler'
-import { saveImageAs } from '../saveImage'
+import { saveMediaFileAs } from '../saveMediaFile'
 import {
   useGeneratedImageAs,
   inputChannelEnabled,
@@ -154,7 +154,7 @@ onBeforeUnmount(() => {
           title="Save image as…"
           aria-label="Save image as"
           :disabled="!fullSrc"
-          @click="saveImageAs(store.path!)"
+          @click="saveMediaFileAs(store.path!)"
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />

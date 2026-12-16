@@ -50,7 +50,7 @@ import {
 import { baseName } from '../search'
 import { toast } from '../toast'
 import { confirm } from '../confirm'
-import { saveImageAs } from '../saveImage'
+import { saveMediaFileAs } from '../saveMediaFile'
 import ImageFromPath from './ImageFromPath.vue'
 import DownloadProgress from './DownloadProgress.vue'
 import ModelPickerDialog from './ModelPickerDialog.vue'
@@ -3076,7 +3076,7 @@ function fmtBytes(n: number): string {
                 <button
                   class="icon save-image"
                   :title="isAudioFile(m.image.path) ? 'Save audio as…' : 'Save image as…'"
-                  @click="saveImageAs(m.image.path)"
+                  @click="saveMediaFileAs(m.image.path)"
                 >
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />

@@ -8,11 +8,10 @@
 import { toast } from './toast'
 
 /** Save As dialog via main; on success toast with an "Open folder" action.
- *  The label follows the file type — vid_gen outputs are Motion-JPEG .avi and
- *  generated music artifacts are .wav. */
-export async function saveImageAs(path: string): Promise<void> {
+ *  The label follows the file type. */
+export async function saveMediaFileAs(path: string): Promise<void> {
   try {
-    const saved = await window.api.saveImage(path)
+    const saved = await window.api.saveMediaFile(path)
     if (saved) {
       const isVideo = /\.(mp4|avi|webm|mov)$/i.test(path)
       const isAudio = /\.(wav|mp3|ogg|oga|flac|aac|m4a|opus|wma|aiff|aif|amr|weba)$/i.test(path)
