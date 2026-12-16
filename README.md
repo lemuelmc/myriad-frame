@@ -133,7 +133,7 @@ Planned directions for future releases (in rough priority order):
 - **ControlNet support & management** — attach ControlNet conditions (pose, depth, canny, etc.) to generations, with a management UI for model and preset selection.
 - **IP-Adapter & ADetailer support** — IP-Adapter for reference-image style/fidelity adaptation, and ADetailer for automatic face/hand refinement of generated images, each with its own model management UI.
 - ~~**In-built masking & inpainting** — draw/paint a mask directly on the canvas for inpainting, outpainting, and region-based edits without external image editors.~~
-- **Audio generation support** — drive text-to-audio / audio generation runtimes alongside image generation.
+- ~~**Audio generation support** — drive text-to-audio / audio generation runtimes alongside image generation.~~
 - ~~**Video generation support** — generate short clips from prompts (and prompt + reference/image) through supported video runtimes.~~
 - ~~**Unified Resolution Selector** — a single resolution picker replacing scattered width/height controls: aspect-ratio presets, orientation, custom width/height, megapixels and divisible-by sliders, with a live preview.~~
 - ~~**UI for image resize / crop** — a non-destructive overlay to resize and crop attached images before generation: resolution presets, custom dimensions, crop-only mode, zoom/rotate tools, saving edits as new files.~~
@@ -164,6 +164,9 @@ data/
   Picker** dialog, and choose a resolution via the **Resolution selector** dialog
   (aspect-ratio presets, orientation, custom width/height, megapixels and divisible-by
   sliders, live preview). Composer toolbar:
+  - **Audio generation** — pick an **Audio** model (ACE-Step 1.5 / ACE Music) to
+    generate music: lyrics + duration + seed composer fields, music sampling
+    overrides, inline `.wav` players, and save-as format conversion.
   - **Add input images** / **Add reference images** — attach up to `max_image_input`
     input images (`--init-img`) and `max_reference` reference images (`--ref-image`);
     picking offers an optional **Edit** step that opens a full-screen, non-destructive
@@ -234,6 +237,7 @@ A short demo of the built-in inpainting workflow (painting a mask over an image 
 ## Screenshots
 
 <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;">
+  <figure style="margin:0"><img src="docs/assets/audio_ace_step_support.png" alt="Audio generation with ACE-Step" style="width:100%;border-radius:6px;"><figcaption style="font-size:12px;color:#666;margin-top:4px;">Audio generation — ACE-Step</figcaption></figure>
   <figure style="margin:0"><img src="docs/assets/improved_model_selector.png" alt="Model picker dialog" style="width:100%;border-radius:6px;"><figcaption style="font-size:12px;color:#666;margin-top:4px;">Model picker</figcaption></figure>
   <figure style="margin:0"><img src="docs/assets/improved_model_management.png" alt="Model management dialog" style="width:100%;border-radius:6px;"><figcaption style="font-size:12px;color:#666;margin-top:4px;">Model management</figcaption></figure>
   <figure style="margin:0"><img src="docs/assets/improved_sampling_settings.png" alt="Improved sampling settings" style="width:100%;border-radius:6px;"><figcaption style="font-size:12px;color:#666;margin-top:4px;">Improved sampling settings</figcaption></figure>

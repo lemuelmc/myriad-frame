@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Myriad Frame — a desktop front-end for stable-diffusion.cpp</title>
-  <meta name="description" content="Myriad Frame is a free, open-source Electron + Vue 3 desktop app that manages model downloads and drives image generation through the bundled stable-diffusion.cpp (sd-cli) runtime." />
+  <meta name="description" content="Myriad Frame is a free, open-source Electron + Vue 3 desktop app that manages model downloads and drives image, video, and audio generation through the bundled stable-diffusion.cpp (sd-cli) and audio.cpp runtimes." />
   <meta name="theme-color" content="#0f1115" />
 
   <!-- Open Graph -->
   <meta property="og:title" content="Myriad Frame" />
-  <meta property="og:description" content="Manage sessions, download and select models, and drive sd-cli image generation — all in one desktop app." />
+  <meta property="og:description" content="Manage sessions, download and select models, and drive sd-cli image/video and audio.cpp music generation — all in one desktop app." />
   <meta property="og:type" content="website" />
   <meta property="og:image" content="assets/improved_model_selector.png" />
 
@@ -46,7 +46,7 @@
       <img class="logo" src="assets/logo-square-medium.png" alt="Myriad Frame" />
       <span class="eyebrow">Electron + Vue 3 · Open Source</span>
       <h1>Myriad Frame</h1>
-      <p class="lead">A free, open-source desktop front-end for <a href="https://github.com/leejet/stable-diffusion.cpp" rel="noopener" target="_blank">stable-diffusion.cpp</a>. Manage chat sessions, download and select models, and drive image/video generation through a bundled <code>sd-cli</code> runtime — all in one place.</p>
+      <p class="lead">A free, open-source desktop front-end for <a href="https://github.com/leejet/stable-diffusion.cpp" rel="noopener" target="_blank">stable-diffusion.cpp</a>. Manage chat sessions, download and select models, and drive image/video generation through a bundled <code>sd-cli</code> runtime and music generation through a bundled <code>audio.cpp</code> runtime — all in one place.</p>
       <div class="ctas">
         <a class="btn primary" href="https://github.com/lemuelmc/myriad-frame/releases" rel="noopener" target="_blank">Download Release</a>
         <a class="btn" href="https://github.com/lemuelmc/myriad-frame" rel="noopener" target="_blank">View on GitHub</a>
@@ -60,7 +60,7 @@
     <div class="wrap">
       <div class="center">
         <span class="eyebrow">What it does</span>
-        <h2>Everything you need to generate images/videos locally</h2>
+        <h2>Everything you need to generate images, videos, and music locally</h2>
         <p class="lead">A clean, JSON-driven desktop app that keeps all behavior easy to configure.</p>
       </div>
       <div class="grid">
@@ -82,7 +82,12 @@
         <div class="card reveal">
           <div class="icon">⚡</div>
           <h3>Fast sd-cli runtime</h3>
-          <p>Runs on <a href="https://github.com/leejet/stable-diffusion.cpp" rel="noopener" target="_blank">stable-diffusion.cpp</a> with CUDA/Vulkan or CPU support. Recommended runtime is auto-selected per platform and GPU.</p>
+          <p>Runs on <a href="https://github.com/leejet/stable-diffusion.cpp" rel="noopener" target="_blank">stable-diffusion.cpp</a> with CUDA/Vulkan or CPU support. Recommended runtime is auto-selected per platform and GPU. A bundled <code>audio.cpp</code> runtime handles music generation.</p>
+        </div>
+        <div class="card reveal">
+          <div class="icon">🎵</div>
+          <h3>Audio generation</h3>
+          <p>Compose full songs locally with <strong>ACE-Step 1.5</strong> and <strong>ACE Music V1 Flash</strong> via a bundled <code>audio.cpp</code> runtime — lyrics, duration, seed, and music sampling options in a dedicated composer, with inline audio players and save-as format conversion.</p>
         </div>
         <div class="card reveal">
           <div class="icon">🚀</div>
@@ -206,6 +211,7 @@
             <figure class="cf-item reveal" data-index="16"><img src="assets/control_net_test.png" alt="Control Net generation result" loading="lazy" /><figcaption>Control Net — result</figcaption></figure>
             <figure class="cf-item reveal" data-index="17"><img src="assets/ip_adapter_settings.png" alt="IP Adapter dialog" loading="lazy" /><figcaption>IP Adapter</figcaption></figure>
             <figure class="cf-item reveal" data-index="18"><img src="assets/adetailer_support.png" alt="ADetailer dialog" loading="lazy" /><figcaption>ADetailer</figcaption></figure>
+            <figure class="cf-item reveal" data-index="19"><img src="assets/audio_ace_step_support.png" alt="ACE-Step music generation" loading="lazy" /><figcaption>Audio generation — ACE-Step</figcaption></figure>
           </div>
         </div>
         <div class="coverflow-controls">
@@ -222,8 +228,8 @@
     <div class="wrap">
       <div class="center">
         <span class="eyebrow">Model families</span>
-        <h2>Twenty-five model families, one catalog</h2>
-        <p class="lead">From Flux and SDXL to WAN and LTX — every family ships as quantized GGUF weights with its own VAE and text encoder(s), browsable and downloadable without leaving the app.</p>
+        <h2>Twenty-seven model families, one catalog</h2>
+        <p class="lead">From Flux and SDXL to WAN, LTX, and ACE music generation — every family ships as quantized GGUF weights with its own VAE and text encoder(s), browsable and downloadable without leaving the app.</p>
       </div>
       <div class="fam-groups">
         <div class="fam-group reveal">
@@ -398,10 +404,30 @@
             </div>
           </div>
         </div>
+        <div class="fam-group reveal">
+          <div class="fam-group-head">
+            <h3>Music models</h3>
+            <span class="fam-count">2 families</span>
+          </div>
+          <div class="fam-grid">
+            <div class="fam">
+              <span class="fam-type audio">Text to music</span>
+              <h4>ACE-Step 1.5</h4>
+              <p>ACE-Step 1.5 composes full songs from a style description and optional lyrics, with task routes, duration, and seed control — paired with its own VAE and 5Hz LM encoder.</p>
+              <div class="fam-tags"><span class="fam-tag">Music</span><span class="fam-tag">Lyrics</span><span class="fam-tag">Duration</span></div>
+            </div>
+            <div class="fam">
+              <span class="fam-type audio">Text to music</span>
+              <h4>ACE Music V1 Flash</h4>
+              <p>ACE Music V1 Flash — a self-contained GGUF package for fast local music generation.</p>
+              <div class="fam-tags"><span class="fam-tag">Music</span><span class="fam-tag">Self-contained</span></div>
+            </div>
+          </div>
+        </div>
       </div>
       <p class="fam-note">
         Image families can be styled with <strong>LoRA adapters</strong> from CivitAI, and a local
-        <strong>Gemma 3</strong> LLM rewrites prompts on demand.
+        <strong>Gemma 4</strong> LLM rewrites prompts on demand.
       </p>
     </div>
   </section>

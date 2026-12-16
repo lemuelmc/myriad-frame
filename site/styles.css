@@ -445,6 +445,10 @@ button.primary:hover {
   color: var(--ok);
   background: rgba(67, 209, 124, 0.14);
 }
+.fam-type.audio {
+  color: var(--warn);
+  background: rgba(255, 180, 84, 0.14);
+}
 .fam h4 {
   margin: 0 0 4px;
   font-size: 16px;
