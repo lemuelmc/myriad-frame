@@ -2597,6 +2597,9 @@ export interface AudioGenerationResult {
   name: string
 }
 
+/** Audio conversion target formats (plans/save-audio-as-format.md). */
+export type AudioConvertFormat = 'mp3' | 'flac' | 'ogg' | 'm4a'
+
 /** Renderer → main payload for `masks:save` (inpaint / outpaint / paint dialog Save). */
 export interface MaskSaveRequest {
   /** 'paint' carries the MERGED background+strokes image in `maskPng` (brush

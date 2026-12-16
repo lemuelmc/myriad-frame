@@ -1,10 +1,10 @@
 {
   "name": "myriad_frame",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Myriad Frame - an Electron front-end for sd-cli (stable-diffusion.cpp)",
   "main": "./out/main/index.js",
   "author": "Myriad Frame",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "private": true,
   "scripts": {
     "clean": "sh scripts/clean.sh",

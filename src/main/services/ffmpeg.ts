@@ -15,7 +15,7 @@ import {
   rmSync,
   statSync
 } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import extractZip from 'extract-zip'
 import { loadFfmpegConfig } from './config'
 import { dataRoot } from './data'
@@ -304,3 +304,91 @@ export async function extractFrames(videoPath: string, framesDir: string): Promi
     })
   })
 }
+
+/** Supported audio conversion targets (plans/save-audio-as-format.md). */
+export type AudioFormat = 'mp3' | 'flac' | 'ogg' | 'm4a'
+
+/** Vorbis quality ladder: kbps → -q:a (the conventional VBR mapping). */
+const VORBIS_Q: Record<number, number> = { 128: 5, 192: 6, 256: 7, 320: 8 }
+
+/** File extension per format (the `.wav` suffix is REPLACED by this). */
+const FORMAT_EXT: Record<AudioFormat, string> = {
+  mp3: '.mp3',
+  flac: '.flac',
+  ogg: '.ogg',
+  m4a: '.m4a'
+}
+
+/**
+ * Convert a generated `.wav` to MP3 / FLAC / OGG / M4A with the bundled
+ * ffmpeg (plans/save-audio-as-format.md). The converted file is written
+ * NEXT TO the source (same directory, `.wav` extension replaced) unless
+ * `outputDir` is given — then it lands in that folder under the same
+ * base name. The source is never deleted. Never overwrites: when the
+ * target already exists a `-1`, `-2`, … suffix is appended first, so the
+ * output path is always fresh (`-y` is belt-and-suspenders, mirroring
+ * convertToMp4).
+ *
+ * `bitrateKbps` applies to the lossy formats only (MP3 `-b:a`, M4A
+ * `-b:a` + `+faststart`, OGG mapped to `-q:a`); FLAC ignores it.
+ * Returns the converted file path; rejects with the ffmpeg stderr tail.
+ */
+export async function convertAudio(
+  input: string,
+  format: AudioFormat,
+  bitrateKbps?: number,
+  outputDir?: string
+): Promise<string> {
+  if (!input.toLowerCase().endsWith('.wav')) {
+    throw new Error(`convertAudio: only .wav input is supported (got ${input})`)
+  }
+  // Output path: replace the .wav extension — same directory as the source,
+  // or the user-chosen outputDir when provided.
+  const srcName = basename(input)
+  const name = srcName.slice(0, srcName.length - 4)
+  const ext = FORMAT_EXT[format]
+  const dir =
+    outputDir && outputDir.trim() !== ''
+      ? outputDir
+      : input.slice(0, input.length - srcName.length - 1) || '.'
+  let output = join(dir, name + ext)
+  // Collision: never overwrite — append -1, -2, … until fresh.
+  let n = 1
+  while (existsSync(output)) {
+    output = join(dir, `${name}-${n}${ext}`)
+    n += 1
+  }
+
+  const binary = await ensureFfmpeg()
+  const codecArgs: string[] =
+    format === 'mp3'
+      ? ['-c:a', 'libmp3lame', '-b:a', `${bitrateKbps ?? 192}k`]
+      : format === 'm4a'
+        ? ['-c:a', 'aac', '-b:a', `${bitrateKbps ?? 192}k`, '-movflags', '+faststart']
+        : format === 'ogg'
+          ? ['-c:a', 'libvorbis', '-q:a', String(VORBIS_Q[bitrateKbps ?? 192] ?? 6)]
+          : ['-c:a', 'flac']
+
+  await new Promise<void>((resolve, reject) => {
+    const args = ['-y', '-i', input, ...codecArgs, output]
+    // Debug aid (same pattern as convertToMp4): log the full command line.
+    if (createSettingsService().get().debug) {
+      const quoteArg = (a: string): string =>
+        /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+      console.log(`[ffmpeg] ${[binary, ...args.map(quoteArg)].join(' ')}`)
+    }
+    const child = spawn(binary, args, { windowsHide: true })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      // Keep only the tail — ffmpeg's progress spam would grow unbounded.
+      stderr = (stderr + chunk.toString('utf-8')).slice(-4000)
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`ffmpeg audio conversion failed (exit ${code}): ${stderr.slice(-500).trim()}`))
+    })
+  })
+  return output
+}
+

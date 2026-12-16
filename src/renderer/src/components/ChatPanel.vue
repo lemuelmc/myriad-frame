@@ -54,12 +54,14 @@ import { baseName } from '../search'
 import { toast } from '../toast'
 import { confirm } from '../confirm'
 import { saveMediaFileAs } from '../saveMediaFile'
+import type { AudioConvertFormat } from '@shared/types'
 import ImageFromPath from './ImageFromPath.vue'
 import DownloadProgress from './DownloadProgress.vue'
 import ModelPickerDialog from './ModelPickerDialog.vue'
 import ResolutionSelectorDialog from './ResolutionSelectorDialog.vue'
 import { matchesPresetDimensions } from './resolutionMath'
 import NegativePromptDialog from './NegativePromptDialog.vue'
+import AudioSaveDialog from './AudioSaveDialog.vue'
 import SessionSamplingDialog from './SessionSamplingDialog.vue'
 import MusicSamplingDialog from './MusicSamplingDialog.vue'
 import LoraDialog from './LoraDialog.vue'
@@ -386,6 +388,75 @@ const isMusicMode = computed(() => {
 // gated by the music channel computeds below.
 function isAudioFile(path: string | undefined): boolean {
   return !!path && path.toLowerCase().endsWith('.wav')
+}
+
+// Audio "Convert & save as…" dialog state (plans/save-audio-as-format.md):
+// the path of the .wav the dialog is open for ('' = closed), plus a per-path
+// converting flag so the button is disabled while the conversion runs.
+const audioSavePath = ref('')
+const convertingAudio = ref(false)
+
+function openAudioSaveDialog(path: string): void {
+  if (convertingAudio.value) return
+  audioSavePath.value = path
+}
+
+async function onConvertAudio(
+  format: AudioConvertFormat,
+  bitrateKbps?: number,
+  outputDir?: string
+): Promise<void> {
+  const path = audioSavePath.value
+  if (!path || convertingAudio.value) return
+  convertingAudio.value = true
+  try {
+    const saved = await window.api.convertAudioAs(path, format, bitrateKbps, outputDir)
+    if (saved) {
+      toast(`Audio saved (${format.toUpperCase()})`, 'ok', 5000, {
+        label: 'Open folder',
+        run: () => {
+          if (typeof window.api.showInFolder !== 'function') {
+            toast('Restart the app to enable "Open folder"', 'error', 6000)
+            return
+          }
+          // Reveal the CONVERTED file itself — showItemInFolder opens its
+          // parent folder, so this always lands in the folder the file was
+          // actually written to (the custom outputDir, or next to the source)
+          // regardless of what the OS file manager last visited.
+          window.api
+            .showInFolder(saved)
+            .then((ok) => {
+              if (!ok) {
+                // The converted path vanished (deleted/moved between saving
+                // and the click) — fall back to the folder it was written
+                // into so the user still lands somewhere useful.
+                const fallbackDir = outputDir || path.replace(/[\\/][^\\/]*$/, '')
+                window.api
+                  .showInFolder(fallbackDir)
+                  .then((ok2) => {
+                    if (!ok2) toast('File no longer exists', 'error')
+                  })
+                  .catch(() => toast('File no longer exists', 'error'))
+              }
+            })
+            .catch((err) => {
+              toast(
+                `Could not open folder: ${err instanceof Error ? err.message : String(err)}`,
+                'error',
+                6000
+              )
+            })
+        }
+      })
+    } else {
+      toast('Audio conversion failed — details in Settings → Logs', 'error', 6000)
+    }
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 'error', 6000)
+  } finally {
+    convertingAudio.value = false
+    audioSavePath.value = ''
+  }
 }
 const resolutions = computed<ResolutionEntry[]>(() =>
   appStore.resolutionsFor(diffusionType.value)
@@ -3187,6 +3258,22 @@ function fmtBytes(n: number): string {
                     <path d="M12 15V3" />
                   </svg>
                 </button>
+                <!-- Audio artifacts also get "Convert & save as…" (distinct
+                     title — the plain save above already says "Save audio
+                     as…"): opens AudioSaveDialog (format + bitrate), the
+                     parent converts via ffmpeg and toasts. Disabled while a
+                     conversion is in flight. -->
+                <button
+                  v-if="isAudioFile(m.image.path)"
+                  class="icon convert-audio"
+                  title="Convert & save as…"
+                  :disabled="convertingAudio"
+                  @click="openAudioSaveDialog(m.image.path)"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M2 12h4l2-7 4 14 2-7h4" />
+                  </svg>
+                </button>
                 <button
                   v-if="upscaleAllowedForPath(m.image.path) && !isAudioFile(m.image.path)"
                   class="icon upscale-image"
@@ -4005,6 +4092,12 @@ function fmtBytes(n: number): string {
       :session-name="sessionsStore.active?.name ?? ''"
       @save="onSaveNegative"
       @close="negOpen = false"
+    />
+    <AudioSaveDialog
+      v-if="audioSavePath"
+      :path="audioSavePath"
+      @convert="onConvertAudio"
+      @close="audioSavePath = ''"
     />
     <SessionSamplingDialog
       v-if="samplingOpen"

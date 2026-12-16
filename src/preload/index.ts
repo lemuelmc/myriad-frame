@@ -95,6 +95,19 @@ const api = {
     ipcRenderer.invoke('resize:save', req),
   /** Resolves the absolute saved file path, or null when canceled/failed. */
   saveMediaFile: (p: string): Promise<string | null> => ipcRenderer.invoke('app:saveMediaFile', p),
+  /**
+   * Convert a generated .wav to MP3 / FLAC / OGG / M4A (plans/save-audio-as-format.md).
+   * The converted file lands next to the source — or in `outputDir` when
+   * given (a folder the user picked); resolves its absolute path, or null
+   * on invalid input / conversion failure (the renderer toasts it).
+   */
+  convertAudioAs: (
+    p: string,
+    format: 'mp3' | 'flac' | 'ogg' | 'm4a',
+    bitrateKbps?: number,
+    outputDir?: string
+  ): Promise<string | null> =>
+    ipcRenderer.invoke('app:convertAudio', p, format, bitrateKbps, outputDir),
   /** Reveal the file in the OS file manager (selects the file). */
   showInFolder: (p: string): Promise<boolean> => ipcRenderer.invoke('app:showInFolder', p),
   /** Open the file with the OS default application (e.g. the .avi video player). */

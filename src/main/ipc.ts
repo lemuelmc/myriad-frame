@@ -82,7 +82,7 @@ import { saveResized } from './services/resize'
 import { createRuntimeService } from './services/runtime'
 import { createSessionsService } from './services/sessions'
 import { createSettingsService } from './services/settings'
-import { convertToMp4, ensureFfmpeg, extractFrames } from './services/ffmpeg'
+import { convertAudio, convertToMp4, ensureFfmpeg, extractFrames } from './services/ffmpeg'
 import { defaultModelInstalled, enhancePrompt, stopActiveEnhance } from './services/llm'
 import { ensureLlmRuntime, llmStatus } from './services/llm-runtime'
 import {
@@ -910,6 +910,38 @@ export function registerIpc(): void {
     await fs.promises.copyFile(imagePath, res.filePath)
     return res.filePath
   })
+
+  // Convert a generated .wav to MP3 / FLAC / OGG / M4A next to the source —
+  // or into a user-chosen outputDir when provided (plans/save-audio-as-format.md).
+  // Follows the app:saveMediaFile convention: returns null on invalid/missing
+  // input rather than throwing (the renderer's error toast surfaces the
+  // failure either way).
+  ipcMain.handle(
+    'app:convertAudio',
+    async (
+      _e,
+      audioPath: string,
+      format: string,
+      bitrateKbps?: number,
+      outputDir?: string
+    ): Promise<string | null> => {
+      if (!existsSync(audioPath)) return null
+      if (!['mp3', 'flac', 'ogg', 'm4a'].includes(format)) return null
+      if (format === 'flac' && bitrateKbps !== undefined) return null
+      if (bitrateKbps !== undefined && (!Number.isInteger(bitrateKbps) || bitrateKbps <= 0)) return null
+      if (outputDir !== undefined && !existsSync(outputDir)) return null
+      try {
+        return await convertAudio(
+          audioPath,
+          format as 'mp3' | 'flac' | 'ogg' | 'm4a',
+          bitrateKbps,
+          outputDir
+        )
+      } catch {
+        return null
+      }
+    }
+  )
 
   // Reveal a file in the OS file manager (selects it). Returns false when the
   // path no longer exists (e.g. deleted between saving and clicking the link).
