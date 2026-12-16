@@ -462,7 +462,14 @@ const allowControlVideo = computed(() => sampling.value?.control_video?.show ===
 const allowEndImage = computed(() => sampling.value?.end_image_input.show === true)
 // Repeatable reference channels (--ref-audio / --ref-video, MiniMax-H3
 // Ref2VA) — image_reference-style arrays capped by the channel `max`.
-const allowAudioRef = computed(() => sampling.value?.audio_reference?.show === true)
+// Hidden in music mode: the ace_step_1_5 descriptor reuses `audio_reference`
+// for the MUSIC-LOCAL single-valued timbre channel (Phase 6), which the
+// music-only button above already renders via `musicAudioReference` — a second
+// button here would duplicate it (and feed the sd-cli --ref-audio path, which
+// music sessions never use).
+const allowAudioRef = computed(
+  () => !isMusicMode.value && sampling.value?.audio_reference?.show === true
+)
 const maxAudioRef = computed(() => sampling.value?.audio_reference?.max ?? 0)
 const allowVideoRef = computed(() => sampling.value?.video_reference?.show === true)
 const maxVideoRef = computed(() => sampling.value?.video_reference?.max ?? 0)
