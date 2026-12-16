@@ -7,6 +7,7 @@ License: Apache License 2.0 — permissive; allows use, modification, and distri
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type {
+  AceMusicSamplingValues,
   AceStepSamplingValues,
   AudioGenerationRequest,
   CatalogEntry,
@@ -23,6 +24,7 @@ import type {
   AdetailerSettings
 } from '@shared/types'
 import {
+  ACE_MUSIC_SAMPLING_KEY_MAP,
   ACE_STEP_FALLBACK,
   ACE_STEP_ROUTE_ELIGIBILITY,
   ACE_STEP_SAMPLING_KEY_MAP,
@@ -30,7 +32,8 @@ import {
   FALLBACK_SAMPLING,
   applySamplingOverrides,
   isValidSeed,
-  normalizeAceStepOverrides
+  normalizeAceStepOverrides,
+  SEED_MAX
 } from '@shared/types'
 import { useAppStore } from '../stores/app'
 import { useResizeStore } from '../stores/resize'
@@ -173,12 +176,16 @@ const musicLyrics = ref('')
 const musicDuration = ref<number | null>(null)
 const musicSeed = ref<number | null>(null)
 const musicSeedRandom = ref(true)
-// Music sampling payload (plans/ace-step-sampling-support.md Phase 6): the
-// dialog's materialized snapshot persisted as session.inputs.musicSampling,
-// plus the single-valued music audio channels (source WAV + timbre WAV — the
-// music-local twins of the image-side audioPath/audioRefPaths, which ride
-// gen:start and are NOT reused here) and the music-local LoRA pick.
+// Music sampling payloads (plans/ace-step-sampling-support.md Phase 6 +
+// plans/ace-music-sampling-support.md): the dialog's materialized snapshot —
+// musicSampling (ACE-Step) OR musicAceMusicSampling (ACE Music), one per
+// family (a session's family is fixed at model selection; a family change
+// clears the sibling slot, Risk #6) — plus the single-valued music audio
+// channels (source WAV + timbre WAV — the music-local twins of the image-side
+// audioPath/audioRefPaths, which ride gen:start and are NOT reused here;
+// ACE-Step only) and the music-local LoRA pick (ACE-Step only).
 const musicSampling = ref<AceStepSamplingValues | null>(null)
+const musicAceMusicSampling = ref<AceMusicSamplingValues | null>(null)
 const musicAudioInput = ref('')
 const musicAudioReference = ref('')
 
@@ -217,17 +224,33 @@ function persistInputs(sessionId: string | null, patch: SessionInputs): void {
     if (typeof patch.musicSeed === 'number' && isValidSeed(patch.musicSeed)) merged.musicSeed = patch.musicSeed
     else delete merged.musicSeed
   }
-  // Music sampling keys (plans/ace-step-sampling-support.md Phase 6) — the
-  // renderer-side twin of the sessions.ts setInputs whitelist (BOTH gates must
-  // be extended for a new key to persist). Snapshots are plain objects (the
-  // dialog's Save emits a fresh plain object; never a reactive Proxy — the
-  // structured-clone DataCloneError trap documented on the resolution arm).
+  // Music sampling keys (plans/ace-step-sampling-support.md Phase 6 +
+  // plans/ace-music-sampling-support.md Phase 5) — the renderer-side twin of
+  // the sessions.ts setInputs whitelist (BOTH gates must be extended for a new
+  // key to persist). Snapshots are plain objects (the dialog's Save emits a
+  // fresh plain object; never a reactive Proxy — the structured-clone
+  // DataCloneError trap documented on the resolution arm).
   if (patch.musicSampling !== undefined) {
     if (patch.musicSampling) {
       merged.musicSampling = JSON.parse(JSON.stringify(patch.musicSampling)) as AceStepSamplingValues
     } else {
       delete merged.musicSampling
     }
+  }
+  if (patch.musicAceMusicSampling !== undefined) {
+    if (patch.musicAceMusicSampling) {
+      merged.musicAceMusicSampling = JSON.parse(JSON.stringify(patch.musicAceMusicSampling)) as AceMusicSamplingValues
+    } else {
+      delete merged.musicAceMusicSampling
+    }
+  }
+  // Family-change sibling clear (Risk #6): when the patch carries a family,
+  // the OTHER family's snapshot key is dropped from the pending merge so a
+  // stale snapshot never feeds the wrong family's send.
+  if (patch.family === 'ace_music') {
+    delete merged.musicSampling
+  } else if (patch.family === 'ace_step_1_5' || patch.family === 'ace_step1_5') {
+    delete merged.musicAceMusicSampling
   }
   if (patch.musicAudioInput !== undefined) {
     if (patch.musicAudioInput.trim()) merged.musicAudioInput = patch.musicAudioInput
@@ -331,6 +354,18 @@ const diffusionType = computed(() => modelEntry.value?.diffusionType ?? '')
 // so the composer swaps the resolution/reference/init-image controls for the
 // music fields (prompt / lyrics / duration / seed) and sends through the
 // dedicated window.api.audioGenerate flow instead of gen:start.
+/** Resolved music family for the CURRENT composer state — 'ace_music' when
+ *  the selected model (or, until the catalog resolves, the restored session)
+ *  belongs to the ACE Music family; 'ace_step_1_5' otherwise (the pre-dispatch
+ *  default). composerFamily is the restore-time fallback for the window before
+ *  modelEntry resolves. */
+const composerFamily = ref<'ace_music' | 'ace_step_1_5' | null>(null)
+const isAceMusicFamily = computed(() => {
+  const dt = modelEntry.value?.diffusionType
+  if (typeof dt === 'string' && dt.trim() === 'ace_music') return true
+  return !dt && composerFamily.value === 'ace_music'
+})
+
 const isMusicMode = computed(() => {
   const dt = modelEntry.value?.diffusionType
   if (!dt) return false
@@ -1557,9 +1592,16 @@ watch(
     // echo (and vice versa).
     lastHandledSeed = inputs?.musicSeed
     lastHandledDuration = typeof inputs?.musicDuration === 'number' && inputs.musicDuration > 0 ? inputs.musicDuration : null
-    // Music sampling keys (Phase 6) — restored on EVERY branch like the music
-    // fields above: the dialog snapshot + the single-valued audio channels.
+    // Music sampling keys (Phase 6 + ace-music Phase 5) — restored on EVERY
+    // branch like the music fields above: the dialog snapshot (family-specific
+    // slot), the single-valued audio channels, and the composer's own
+    // family flag (drives the family-aware rows/validation while the catalog
+    // re-resolves the model).
+    const restoreFamily =
+      inputs?.family === 'ace_music' ? 'ace_music' : inputs?.family === 'ace_step1_5' ? 'ace_step_1_5' : inputs?.family ?? null
+    composerFamily.value = restoreFamily
     musicSampling.value = inputs?.musicSampling ?? null
+    musicAceMusicSampling.value = inputs?.musicAceMusicSampling ?? null
     musicAudioInput.value = inputs?.musicAudioInput ?? ''
     musicAudioReference.value = inputs?.musicAudioReference ?? ''
     if (!inputs || !inputs.model) {
@@ -2189,10 +2231,11 @@ async function generateMusic(): Promise<void> {
       // direct dialog-Save assignment), and structured clone throws
       // DataCloneError ("An object could not be cloned") on Proxies — the
       // JSON round-trip guarantees a plain, clone-safe copy.
-      ...(musicSampling.value ? { sampling: JSON.parse(JSON.stringify(musicSampling.value)) } : {}),
-      // Music audio channels (D3a virtual keys) — .wav-only single values.
-      ...(musicAudioInput.value.trim() ? { audioInputPath: musicAudioInput.value.trim() } : {}),
-      ...(musicAudioReference.value.trim() ? { audioReferencePath: musicAudioReference.value.trim() } : {}),
+      ...(musicSamplingSnapshot.value ? { sampling: JSON.parse(JSON.stringify(musicSamplingSnapshot.value)) } : {}),
+      // Music audio channels (D3a virtual keys) — .wav-only single values
+      // (ACE-Step only; ACE Music has no audio channels, D4).
+      ...(isAceMusicFamily ? {} : musicAudioInput.value.trim() ? { audioInputPath: musicAudioInput.value.trim() } : {}),
+      ...(isAceMusicFamily ? {} : musicAudioReference.value.trim() ? { audioReferencePath: musicAudioReference.value.trim() } : {}),
       model: modelEntry.value.name,
       diffusionType: modelEntry.value.diffusionType,
       modelProvider: modelEntry.value.provider,
@@ -2256,9 +2299,9 @@ async function previewMusic(): Promise<void> {
       modelProvider: modelEntry.value.provider,
       ...(hubEntryNameFor(modelEntry.value) ? { diffusionName: hubEntryNameFor(modelEntry.value) } : {}),
       // Same DataCloneError guard as generateMusic — plain copy, never a Proxy.
-      sampling: musicSampling.value ? JSON.parse(JSON.stringify(musicSampling.value)) : undefined,
-      audioInputPath: musicAudioInput.value || undefined,
-      audioReferencePath: musicAudioReference.value || undefined
+      sampling: musicSamplingSnapshot.value ? JSON.parse(JSON.stringify(musicSamplingSnapshot.value)) : undefined,
+      audioInputPath: isAceMusicFamily ? undefined : musicAudioInput.value || undefined,
+      audioReferencePath: isAceMusicFamily ? undefined : musicAudioReference.value || undefined
     })
     previewCommand.value = res.command
   } catch (err) {
@@ -2424,48 +2467,103 @@ async function onSaveControlNet(draft: SessionControlNet | null): Promise<void> 
   controlNetOpen.value = false
 }
 
+/** The family's materialized snapshot — the send/preview/popover source. */
+const musicSamplingSnapshot = computed<AceStepSamplingValues | AceMusicSamplingValues | null>(() =>
+  isAceMusicFamily.value ? musicAceMusicSampling.value : musicSampling.value
+)
+
+/** Client-side twin of the audio:generate ACE Music validation set (plan
+ *  Phase 4/6) — toasts the first violation and returns false. */
+function validateAceMusicClientSide(): boolean {
+  const s = musicAceMusicSampling.value
+  if (!s) return true
+  if (typeof s.execPlan === 'string' && s.execPlan.trim()) {
+    try {
+      JSON.parse(s.execPlan)
+    } catch {
+      toast('The execution plan (exec_plan) is not valid JSON. Fix it in Music sampling → Advanced.', 'error')
+      return false
+    }
+  }
+  const intCheck = (label: string, v: number | null, min: number, max: number): boolean => {
+    if (v == null) return true
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) {
+      toast(`${label} must be an integer between ${min} and ${max} (got ${String(v)}).`, 'error')
+      return false
+    }
+    return true
+  }
+  if (!intCheck('stream_frames_per_event', s.streamFramesPerEvent ?? null, 32, 768)) return false
+  if (!intCheck('kv_cache_alignment', s.kvCacheAlignment ?? null, 1, 24576)) return false
+  if (!intCheck('decoder_tile_frames', s.decoderTileFrames ?? null, 33, Number.MAX_SAFE_INTEGER)) return false
+  if (musicDuration.value != null && (musicDuration.value < 0.08 || musicDuration.value > 600)) {
+    toast(`Duration must be between 0.08 and 600 seconds (got ${musicDuration.value}).`, 'error')
+    return false
+  }
+  if (!musicSeedRandom.value && !isValidSeed(musicSeed.value)) {
+    toast(`Seed must be an integer between 0 and ${SEED_MAX} (got ${String(musicSeed.value)}).`, 'error')
+    return false
+  }
+  if (s.mode === 'streaming' && s.pipelineOverlap === true) {
+    toast('pipeline_overlap is an offline CUDA-only option and cannot be enabled in streaming mode.', 'error')
+    return false
+  }
+  return true
+}
+
 /** Music popover rows (Risk #13): the resolved music sampling — route +
- *  seed/duration (composer-owned) + every SET value of the musicSampling
- *  snapshot, labeled from the shared key map. Empty snapshot ⇒ route +
- *  seed/duration only (the descriptor defaults apply). */
+ *  seed/duration (composer-owned) + every SET value of the family's snapshot,
+ *  labeled from the matching shared key map. Empty snapshot ⇒ route +
+ *  seed/duration only (the descriptor defaults apply). ACE Music has NO
+ *  route/audio/LoRA rows (D4). */
 const musicSamplingRows = computed(() => {
   const rows: { label: string; value: string; title?: string }[] = []
-  rows.push({ label: 'Route', value: musicRoute.value })
+  const aceMusic = isAceMusicFamily.value
+  if (!aceMusic) rows.push({ label: 'Route', value: musicRoute.value })
   rows.push({ label: 'Seed', value: isValidSeed(musicSeed.value) ? `fixed ${musicSeed.value}` : 'random' })
   rows.push({ label: 'Duration', value: musicDuration.value && musicDuration.value > 0 ? `${musicDuration.value} s` : 'auto' })
-  const s = musicSampling.value
+  const s = musicSamplingSnapshot.value
   if (s) {
+    const keyMap: Record<string, string> = aceMusic
+      ? (ACE_MUSIC_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+      : (ACE_STEP_SAMPLING_KEY_MAP as unknown as Record<string, string>)
     for (const [field, value] of Object.entries(s)) {
       if (value == null || value === '') continue
       // Reverse-lookup a label from the key map (field → json key).
       let label = field
-      for (const [jsonKey, f] of Object.entries(ACE_STEP_SAMPLING_KEY_MAP)) {
+      for (const [jsonKey, f] of Object.entries(keyMap)) {
         if (f === field) { label = jsonKey; break }
       }
       rows.push({ label, value: String(value) })
     }
   }
-  if (musicAudioInput.value) rows.push({ label: 'Source audio', value: baseName(musicAudioInput.value), title: musicAudioInput.value })
-  if (musicAudioReference.value) rows.push({ label: 'Reference audio', value: baseName(musicAudioReference.value), title: musicAudioReference.value })
-  const loraPath = sessionsStore.active?.inputs?.musicLora?.path
-  if (loraPath) rows.push({ label: 'LoRA', value: baseName(loraPath), title: loraPath })
+  if (!aceMusic) {
+    if (musicAudioInput.value) rows.push({ label: 'Source audio', value: baseName(musicAudioInput.value), title: musicAudioInput.value })
+    if (musicAudioReference.value) rows.push({ label: 'Reference audio', value: baseName(musicAudioReference.value), title: musicAudioReference.value })
+    const loraPath = sessionsStore.active?.inputs?.musicLora?.path
+    if (loraPath) rows.push({ label: 'LoRA', value: baseName(loraPath), title: loraPath })
+  }
   const sessionId = sessionsStore.active?.id
   if (sessionId) rows.push({ label: 'Session', value: sessionId, title: `data/sessions/${sessionId}.json` })
   return rows
 })
 
-/** Music sampling dialog Save (plans/ace-step-sampling-support.md Phase 6):
- *  the dialog's materialized snapshot (already normalized + route-stripped —
- *  a PLAIN object, never a reactive Proxy) persists as session.inputs
- *  .musicSampling; null (Reset) clears it. */
-async function onSaveMusicSampling(snapshot: AceStepSamplingValues | null): Promise<void> {
+/** Music sampling dialog Save (plans/ace-step-sampling-support.md Phase 6 +
+ *  plans/ace-music-sampling-support.md): the dialog's materialized snapshot
+ *  (already normalized — a PLAIN object, never a reactive Proxy) persists as
+ *  the family-specific session.inputs slot (musicSampling for ACE-Step,
+ *  musicAceMusicSampling for ACE Music); null (Reset) clears it. */
+async function onSaveMusicSampling(snapshot: AceStepSamplingValues | AceMusicSamplingValues | null): Promise<void> {
   const id = sessionsStore.activeId
   if (!id) return
-  musicSampling.value = snapshot
+  const aceMusic = isAceMusicFamily.value
+  if (aceMusic) musicAceMusicSampling.value = snapshot as AceMusicSamplingValues | null
+  else musicSampling.value = snapshot as AceStepSamplingValues | null
   // JSON round-trip: setInputs ships `snapshot` over IPC (structured clone) —
   // guarantee a plain clone-safe copy even if the dialog ever emits a
   // reactive reference (DataCloneError: "An object could not be cloned").
-  await sessionsStore.setInputs(id, { musicSampling: JSON.parse(JSON.stringify(snapshot)) })
+  const key = aceMusic ? 'musicAceMusicSampling' : 'musicSampling'
+  await sessionsStore.setInputs(id, { [key]: JSON.parse(JSON.stringify(snapshot)) } as SessionInputs)
   musicSamplingOpen.value = false
 }
 /** The dialog's direct-writes (D1/D7 single storage): seed / duration / LoRA
@@ -2639,15 +2737,20 @@ const musicRoute = computed<string>(() => {
  *  always surface the channel: their spawn validates a source file, so the
  *  overlay/composer buttons are the user's way to supply one. */
 const musicAllowAudioInput = computed(
-  () => isMusicMode.value && musicRoute.value !== 'text2music' && (appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show ?? appStore.configs?.sampling?.ace_step1_5?.audio_input?.show) === true
+  () => !isAceMusicFamily.value && isMusicMode.value && musicRoute.value !== 'text2music' && (appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show ?? appStore.configs?.sampling?.ace_step1_5?.audio_input?.show) === true
 )
 const musicAllowAudioReference = computed(
-  () => isMusicMode.value && appStore.configs?.sampling?.ace_step_1_5?.audio_reference?.show === true
+  () => !isAceMusicFamily.value && isMusicMode.value && appStore.configs?.sampling?.ace_step_1_5?.audio_reference?.show === true
 )
 
 /** Route-aware send validation (D3) — mirrors the audio:generate handler's
- *  Phase 4 route validation; toasts the first violation and returns false. */
+ *  Phase 4 route validation; toasts the first violation and returns false.
+ *  ACE Music has no routes — runs the ACE Music numeric validation set
+ *  instead (plan Phase 6) and skips the route checks entirely. */
 function validateMusicRoute(): boolean {
+  if (isAceMusicFamily.value) {
+    return validateAceMusicClientSide()
+  }
   const s = musicSampling.value
   const r = musicRoute.value
   const codes = typeof s?.audioCodes === 'string' ? s.audioCodes.trim() : ''
@@ -3295,14 +3398,19 @@ function fmtBytes(n: number): string {
             @input="persistInputs(sessionsStore.activeId, { musicLyrics: musicLyrics })"
           ></textarea>
           <div class="music-opts">
-            <label class="music-opt" title="Track duration in seconds — empty = model auto. Live-synced with the Music sampling dialog's duration row (shared session.inputs.musicDuration storage).">
+            <label
+              class="music-opt"
+              :title="isAceMusicFamily
+                ? 'Track duration in seconds (0.08–600, decimals allowed) — empty applies the CLI default. Live-synced with the Music sampling dialog’s duration row (shared session.inputs.musicDuration storage).'
+                : 'Track duration in seconds — empty = model auto. Live-synced with the Music sampling dialog’s duration row (shared session.inputs.musicDuration storage).'"
+            >
               <span class="music-opt-label">Duration (s)</span>
               <input
                 v-model.number="musicDuration"
                 type="number"
-                min="1"
+                :min="isAceMusicFamily ? '0.08' : '1'"
                 max="600"
-                step="1"
+                :step="isAceMusicFamily ? '0.01' : '1'"
                 placeholder="auto"
                 :disabled="busy"
                 @change="setComposerDuration(musicDuration && musicDuration > 0 ? musicDuration : null)"
@@ -3586,7 +3694,7 @@ function fmtBytes(n: number): string {
           <button
             v-if="isMusicMode"
             class="icon"
-            :class="{ active: !!musicSampling }"
+            :class="{ active: !!musicSamplingSnapshot }"
             title="Music sampling"
             aria-label="Music sampling"
             aria-haspopup="dialog"
@@ -3907,6 +4015,7 @@ function fmtBytes(n: number): string {
     <MusicSamplingDialog
       v-if="musicSamplingOpen"
       :session-name="sessionsStore.active?.name ?? ''"
+      :family="isAceMusicFamily ? 'ace_music' : 'ace_step_1_5'"
       @save="onSaveMusicSampling"
       @seed="onMusicSeed"
       @duration="onMusicDuration"

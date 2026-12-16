@@ -9,7 +9,7 @@ import { ChildProcess, spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ACE_STEP_ROUTE_ELIGIBILITY } from '@shared/types'
-import type { AceStepSamplingValues, AudioGenerationRequest } from '@shared/types'
+import type { AceMusicSamplingValues, AceStepSamplingValues, AudioGenerationRequest } from '@shared/types'
 import { dataRoot } from './data'
 
 /** data/output — the shared output root (sdcli.ts's outputDir convention). */
@@ -112,13 +112,61 @@ function eligible(route: string, optionKey: string): boolean {
   return list === 'all' || list.includes(route)
 }
 
+/** The emit-when-set helper trio (D1b) shared by both family builders. NO arg
+ *  is pre-quoted for the spawn: `spawn()` passes the args directly to the
+ *  child with no shell involved, so any quote characters embedded in a value
+ *  would reach the CLI verbatim (the bool parser rejects `"true"` — quotes
+ *  included). Pasteable-logged command lines are the logger's job: quoteArg()
+ *  there adds quotes for display only. */
+interface ArgPushHelpers {
+  pushFlag: (flag: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string) => void
+  pushReq: (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string) => void
+  pushSess: (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string) => void
+}
+
+/** Build the emit-when-set helper trio bound to `args`, with the family's
+ *  session-option prefix ('ace_step.' for ACE-Step, '' for ACE Music — the
+ *  prefix parameterization is the ONLY intended difference between the two
+ *  families' session options). */
+function makeArgHelpers(args: string[], sessPrefix: string): ArgPushHelpers {
+  // numbers use != null (never truthiness — lmTopK 0 / shift 0 / repaintStart 0
+  // are legitimate values), strings require a non-empty trim.
+  const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+  const str = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
+  const pushFlag: ArgPushHelpers['pushFlag'] = (flag, v, ok, render) => {
+    if (ok(v)) args.push(flag, render(v))
+  }
+  const pushReq: ArgPushHelpers['pushReq'] = (key, v, ok, render) => {
+    if (ok(v)) args.push('--request-option', `${key}=${render(v)}`)
+  }
+  const pushSess: ArgPushHelpers['pushSess'] = (key, v, ok, render) => {
+    if (ok(v)) args.push('--session-option', `${sessPrefix}${key}=${render(v)}`)
+  }
+  return { pushFlag, pushReq, pushSess }
+}
+
+/** The `num`/`str` predicates exported for both builders' guards. */
+const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const str = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
+
+/** True when the request's diffusionType selects the ACE Music family (the
+ *  legacy `ace_step1_5` spelling ≡ `ace_step_1_5`; `ace_music` has no alt
+ *  spelling). Anything else falls through to the ACE-Step builder. */
+function isAceMusicFamily(diffusionType: string | null | undefined): boolean {
+  return typeof diffusionType === 'string' && diffusionType.trim() === 'ace_music'
+}
+
 /**
- * Build the audiocpp_cli argument list. NO arg is pre-quoted for the spawn:
- * `spawn()` passes the args directly to the child with no shell involved, so
- * any quote characters embedded in a value would reach the CLI verbatim (the
- * bool parser rejects `"true"` — quotes included). Pasteable-logged command
- * lines are the logger's job: quoteArg() there adds quotes for display only.
- *
+ * Family dispatch for the audiocpp_cli argument list (plans/
+ * ace-music-sampling-support.md D1): `ace_music` → buildAceMusicArgs(),
+ * anything else → buildAceStepArgs() (behavior unchanged). NO arg is
+ * pre-quoted for the spawn — see makeArgHelpers.
+ */
+export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
+  return isAceMusicFamily(req.diffusionType) ? buildAceMusicArgs(req, paths) : buildAceStepArgs(req, paths)
+}
+
+/**
  * Full descriptor→flag emission (plans/ace-step-sampling-support.md Phase 3):
  * direct flags + `--request-option k=v` + `--session-option ace_step.k=v`,
  * ALL route-gated via ACE_STEP_ROUTE_ELIGIBILITY and ALL emitted under the
@@ -127,7 +175,7 @@ function eligible(route: string, optionKey: string): boolean {
  * suppression anywhere, no suppress-list). Route-dependent CLI defaults
  * (cfg 7.0 extract, shift 3.0) live in the CLI, never in an app lookup (D1c).
  */
-export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
+function buildAceStepArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
   const s: AceStepSamplingValues = req.sampling ?? {}
   const route = aceStepRouteFor(s.task)
   const args: string[] = [
@@ -150,20 +198,9 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
     if (backendIdx >= 0) args[backendIdx + 1] = backendChoice
     else args.push('--backend', backendChoice)
   }
-  // emit-when-set helpers (D1b): numbers use != null (never truthiness —
-  // lmTopK 0 / shift 0 / repaintStart 0 are legitimate values), strings
-  // require a non-empty trim.
-  const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-  const str = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
-  const pushFlag = (flag: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
-    if (ok(v)) args.push(flag, render(v))
-  }
-  const pushReq = (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
-    if (ok(v)) args.push('--request-option', `${key}=${render(v)}`)
-  }
-  const pushSess = (key: string, v: unknown, ok: (x: unknown) => boolean, render: (x: unknown) => string): void => {
-    if (ok(v)) args.push('--session-option', `ace_step.${key}=${render(v)}`)
-  }
+  // emit-when-set helpers (D1b) — the 'ace_step.' session-option prefix is the
+  // only family difference (makeArgHelpers).
+  const { pushFlag, pushReq, pushSess } = makeArgHelpers(args, 'ace_step.')
 
   // Optional lyrics (singable words) — emitted only when non-empty.
   const lyrics = req.lyrics?.trim()
@@ -292,6 +329,115 @@ export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths
   if (routeRequiresAudio(route) && !str(req.audioInputPath) && !str(s.audioCodes)) {
     throw new Error(`Route '${route}' requires a source audio file (or supplied audio codes).`)
   }
+  return args
+}
+
+/**
+ * ACE Music V1 Flash argument list (plans/ace-music-sampling-support.md
+ * Phase 3): `--task gen --family ace_music` — NO --task-route (single task),
+ * lyrics/duration/language/steps/sampler/loop_depth/stream keys/generate_score
+ * go through `--request-option k=v`, session options carry NO family prefix,
+ * and
+ * `--mode streaming` is the only mode echo (offline is the CLI default — a
+ * `--mode offline` echo would be a no-op). Uniform emit-when-set (D1b) —
+ * EXCEPTIONS, never "unified":
+ * - decoder_implicit_gemm guards with != null and emits BOTH `true` and
+ *   `false` literally (its CLI default is TRUE, so `false` is meaningful —
+ *   folding it into the emit-when-true group would silently drop the user's
+ *   explicit false).
+ * - duration_sec is the RAW positive float (never floored — the range starts
+ *   at 0.08) and is OMITTED when unset (no `-1` auto sentinel for this family).
+ * - `native` is a VALID weight type here — the ACE-Step wtOk native-rejection
+ *   guard is deliberately NOT reused.
+ * - bpm / keyscale / timesignature are NEVER emitted (confirmed
+ *   ACE-Step-exclusive metadata — Phase 1).
+ */
+function buildAceMusicArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
+  const s: AceMusicSamplingValues = req.sampling ?? {}
+  const args: string[] = [
+    '--task', 'gen',
+    '--family', 'ace_music',
+    '--model', paths.model,
+    '--backend', paths.backend,
+    '--text', req.prompt ?? ''
+  ]
+  // Sampling-driven `--backend` override (same replace-in-place pattern as
+  // the ACE-Step builder): 'auto' = the app-side detection already baked into
+  // paths.backend; 'best'/explicit tokens replace the detected token in place.
+  const backendChoice = typeof s.backend === 'string' ? s.backend.trim() : ''
+  if (backendChoice && backendChoice !== 'auto') {
+    const backendIdx = args.indexOf('--backend')
+    if (backendIdx >= 0) args[backendIdx + 1] = backendChoice
+    else args.push('--backend', backendChoice)
+  }
+  const { pushReq, pushSess } = makeArgHelpers(args, '')
+  const streaming = s.mode === 'streaming'
+
+  // ---------- request options (Quick Start order first: lyrics / duration_sec,
+  // then language → num_inference_steps → sampler_mode → loop_depth → stream_*
+  // → generate_score per ace_music.md's table order — cosmetic only) ----------
+  const lyrics = req.lyrics?.trim()
+  if (lyrics) pushReq('lyrics', lyrics, str, (x) => x as string)
+  // duration_sec: RAW positive float — a floored 0.5 would become 0 and fail
+  // the CLI's ≥0.08 check; OMIT when unset (the CLI default 30 applies; no
+  // -1 sentinel exists for this family).
+  if (num(req.durationSeconds) && (req.durationSeconds as number) > 0) {
+    args.push('--request-option', `duration_sec=${String(req.durationSeconds)}`)
+  }
+  pushReq('language', s.language, str, (x) => x as string)
+  pushReq('num_inference_steps', s.steps, num, (x) => String(x))
+  pushReq('sampler_mode', s.sampler, str, (x) => x as string)
+  pushReq('loop_depth', s.loopDepth, num, (x) => String(x))
+  // streaming-only (defense-in-depth — the CLI ignores them in offline mode,
+  // but gating keeps the logged command line honest):
+  if (streaming) {
+    pushReq('stream_chunk_policy', s.streamChunkPolicy, str, (x) => x as string)
+    pushReq('stream_frames_per_event', s.streamFramesPerEvent, num, (x) => String(x))
+  }
+  // generate_score emits ONLY when true (false is the CLI default):
+  if (s.generateScore === true) pushReq('generate_score', true, () => true, () => 'true')
+
+  // ---------- mode: --mode streaming only (offline is the CLI default) ----------
+  if (streaming) args.push('--mode', 'streaming')
+
+  // ---------- session options (NO family prefix) ----------
+  // Weight types: 'native' is VALID for ACE Music — only 'none'/empty omits.
+  pushSess('llm_weight_type', s.llmWeightType, str, (x) => x as string)
+  pushSess('dit_weight_type', s.ditWeightType, str, (x) => x as string)
+  pushSess('text_encoder_weight_type', s.textEncoderWeightType, str, (x) => x as string)
+  pushSess('vae_weight_type', s.vaeWeightType, str, (x) => x as string)
+  // Booleans defaulting FALSE emit only when true:
+  if (s.memSaver === true) pushSess('mem_saver', true, () => true, () => 'true')
+  if (s.packedProjections === true) pushSess('packed_projections', true, () => true, () => 'true')
+  if (s.pipelineOverlap === true) pushSess('pipeline_overlap', true, () => true, () => 'true')
+  if (s.decoderDirectOutputConv === true) pushSess('decoder_direct_output_conv', true, () => true, () => 'true')
+  // decoder_implicit_gemm: the inverse-default EXCEPTION — CLI default TRUE,
+  // so `false` is a meaningful value. Guard != null and emit BOTH literals;
+  // do NOT fold into the emit-when-true group above.
+  if (s.decoderImplicitGemm != null) {
+    pushSess('decoder_implicit_gemm', s.decoderImplicitGemm, (x) => x != null, (x) => (x === true ? 'true' : 'false'))
+  }
+  pushSess('kv_cache_alignment', s.kvCacheAlignment, num, (x) => String(x))
+  pushSess('perf_mode', s.perfMode, str, (x) => x as string)
+  pushSess('decoder_tile_frames', s.decoderTileFrames, num, (x) => String(x))
+  // exec_plan: free-text JSON STRING emitted verbatim — one
+  // --session-option exec_plan=<json> arg, NO re-quoting (the doc's shell
+  // quotes exist for the SHELL only; spawn() passes args directly).
+  pushSess('exec_plan', s.execPlan, str, (x) => x as string)
+
+  // ---------- seed + output ----------
+  // Always emit a seed — the request's fixed one when valid, else a fresh
+  // random value (same rule as ACE-Step).
+  args.push(
+    '--seed',
+    String(
+      typeof req.seed === 'number' && Number.isFinite(req.seed) && req.seed >= 0
+        ? Math.floor(req.seed)
+        : randomSeed()
+    )
+  )
+  // Streaming saves the completed result to --out — always present.
+  args.push('--out', paths.output)
   return args
 }
 

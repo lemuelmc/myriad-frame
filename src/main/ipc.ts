@@ -123,6 +123,8 @@ import {
   setRuntimeProgressBroadcaster
 } from './services/downloads'
 import {
+  ACE_MUSIC_FALLBACK,
+  ACE_MUSIC_SAMPLING_KEY_MAP,
   ACE_STEP_FALLBACK,
   ACE_STEP_SAMPLING_KEY_MAP,
   COMPANION_USE_AS_DEFAULTS,
@@ -130,9 +132,11 @@ import {
   SCHEDULER_MODEL_DEFAULT,
   applySamplingOverrides,
   isValidSeed,
+  SEED_MAX,
+  normalizeAceMusicOverrides,
   normalizeAceStepOverrides
 } from '@shared/types'
-import type { AceStepSamplingValues, DownloadsListResult } from '@shared/types'
+import type { AceMusicSamplingValues, AceStepSamplingValues, DownloadsListResult } from '@shared/types'
 
 const hub = createHubService()
 const models = createModelsService()
@@ -338,6 +342,106 @@ function effectiveAceStepSampling(
     return { ...normalized, backend: detectedBackend ?? 'best' }
   }
   return normalized
+}
+
+/**
+ * Resolve the EFFECTIVE ACE Music sampling for a request (plans/
+ * ace-music-sampling-support.md Phase 4): shallow-merge ACE_MUSIC_FALLBACK ←
+ * the sampling.json entry ← the request's `req.sampling` (request winning) —
+ * the same two-tier shape as effectiveAceStepSampling(). Deliberate
+ * differences: NO ace_step_1_5 descriptor fallback (an `ace_music` request
+ * must never silently read the ACE-Step descriptor tier) and the ACE Music
+ * normalizer/key map (no native-stripping, no route gating).
+ */
+function effectiveAceMusicSampling(
+  diffusionType: string,
+  cfg: AllConfigs,
+  reqSampling?: AceMusicSamplingValues | null,
+  detectedBackend?: string | null
+): AceMusicSamplingValues {
+  // Descriptor key → canonical field (ACE_MUSIC_SAMPLING_KEY_MAP — the ONE
+  // translation table). Keys without a map entry (the show:false metadata
+  // trio) never reach the values payload.
+  const entry = ((cfg.sampling[diffusionType] ?? {}) as unknown) as Record<string, { default?: unknown } | undefined>
+  const fromDescriptor: AceMusicSamplingValues = {}
+  for (const [jsonKey, field] of Object.entries(ACE_MUSIC_SAMPLING_KEY_MAP)) {
+    if (!Object.prototype.hasOwnProperty.call(entry, jsonKey)) continue
+    const desc = entry[jsonKey] as { default?: unknown } | undefined
+    if (desc && 'default' in desc) {
+      ;(fromDescriptor as Record<string, unknown>)[field] = desc.default
+    }
+  }
+  const normalized = normalizeAceMusicOverrides(
+    { ...fromDescriptor, ...(reqSampling ?? {}) },
+    ACE_MUSIC_FALLBACK
+  )
+  // Same backend merge rule as the ACE-Step sibling: unset/'auto' ⇒ the
+  // app-side detected token; 'best' and explicit tokens pass through.
+  if (!normalized.backend || normalized.backend === 'auto') {
+    return { ...normalized, backend: detectedBackend ?? 'best' }
+  }
+  return normalized
+}
+
+/** The music family a request selects — resolved from req.diffusionType with
+ *  the legacy `ace_step1_5` ≡ `ace_step_1_5` equivalence; absent ⇒ the
+ *  ACE-Step default (preserves pre-dispatch behavior). */
+function resolveMusicFamily(diffusionType: string | null | undefined): 'ace_music' | 'ace_step_1_5' {
+  return typeof diffusionType === 'string' && diffusionType.trim() === 'ace_music' ? 'ace_music' : 'ace_step_1_5'
+}
+
+/** Validate a positive-integer session/request option within [min, max] —
+ *  the doc types stream_frames_per_event / kv_cache_alignment /
+ *  decoder_tile_frames as integers, so a float must be rejected with a
+ *  user-facing message rather than passed to the CLI. */
+function requireIntInRange(label: string, v: unknown, min: number, max: number): void {
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) {
+    throw new Error(`${label} must be an integer between ${min} and ${max} (got ${String(v)}).`)
+  }
+}
+
+/** Parse exec_plan when non-empty — malformed JSON fails the whole spawn
+ *  opaquely, so it must be rejected up front with a toast-worthy message. */
+function validateAceMusicExecPlan(execPlan: string | null | undefined): void {
+  if (typeof execPlan !== 'string' || !execPlan.trim()) return
+  try {
+    JSON.parse(execPlan)
+  } catch {
+    throw new Error('The execution plan (exec_plan) is not valid JSON. Fix it in Music sampling → Advanced.')
+  }
+}
+
+/** decoder_direct_output_conv requires CUDA + exec_plan decoder.impl=ggml
+ *  (ace_music.md) — a provably-invalid combination WARNS (log + in-app
+ *  notice) instead of blocking, shared by audio:generate and audio:preview
+ *  (parity). The backend judged is the RESOLVED sampling.backend. */
+function warnAceMusicDirectOutputConv(sampling: AceMusicSamplingValues): void {
+  if (sampling.decoderDirectOutputConv !== true) return
+  const backend = (sampling.backend ?? '').toLowerCase()
+  let decoderImpl: unknown
+  try {
+    const parsed = sampling.execPlan ? (JSON.parse(sampling.execPlan) as unknown) : null
+    if (parsed && typeof parsed === 'object' && 'decoder' in parsed) {
+      decoderImpl = (parsed as { decoder?: { impl?: unknown } }).decoder?.impl
+    }
+  } catch {
+    // exec_plan already validated elsewhere — ignore here.
+  }
+  const notCuda = !backend.includes('cuda')
+  const implNotGgml = typeof decoderImpl === 'string' && decoderImpl !== 'ggml'
+  if (!notCuda && !implNotGgml) return
+  const reason =
+    notCuda && implNotGgml
+      ? `backend is not CUDA (${sampling.backend}) and decoder.impl is not ggml (${String(decoderImpl)})`
+      : notCuda
+        ? `backend is not CUDA (${sampling.backend})`
+        : `decoder.impl is not ggml (${String(decoderImpl)})`
+  log.warn(`[audio] decoder_direct_output_conv requires CUDA + exec_plan decoder.impl=ggml — ${reason}; the flag may be rejected at spawn`)
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('audio:notice', `decoder_direct_output_conv requires CUDA and exec_plan decoder.impl=ggml — ${reason}; the CLI may reject the run.`)
+    }
+  }
 }
 
 function effectiveSampling(diffusionType: string, cfg: AllConfigs): SamplingDefaults {
@@ -2926,20 +3030,25 @@ export function registerIpc(): void {
       throw new Error('A generation is already running in this session')
     }
     const session = sessions.get(req.sessionId)
+    // Resolved music family for the whole request (ace_music | ace_step_1_5)
+    // — drives the family literal below, the sampling resolution/normalizer,
+    // the validation set, and the pathFor chain. Absent diffusionType falls
+    // back to ace_step_1_5 (today's behavior).
+    const FAMILY = resolveMusicFamily(req.diffusionType)
+    const isAceMusic = FAMILY === 'ace_music'
     // Persist the music composer fields (model identity + lyrics/duration/seed)
     // so the session remembers them — the whitelist in sessions.setInputs
     // validates. The model/family/diffusionName keys are required for the
     // session-input restore watcher to re-resolve the saved model; the family
-    // is also what the launch companion self-heal
-    // (ensureSessionCompanionDownloads) keys on.
+    // is also what the companion resolution keys on.
     const musicInputs: Partial<SessionInputs> = {
       model: req.model,
-      // The hub family NAME (ace_step_1_5) — MUST match the catalog rows'
+      // The RESOLVED hub family NAME — MUST match the catalog rows'
       // diffusionType so family-scoped dest derivation and the installed
       // short-circuit resolve the SAME slot the file lives in. The legacy
       // 'ace_step1_5' spelling (no underscore) mis-keyed the download dest,
       // which re-queued an already-installed GGUF as pending forever.
-      family: 'ace_step_1_5',
+      family: FAMILY,
       ...(req.modelProvider ? { modelProvider: req.modelProvider } : {}),
       ...(req.diffusionName ? { diffusionName: req.diffusionName } : {})
     }
@@ -2948,10 +3057,20 @@ export function registerIpc(): void {
       musicInputs.musicDuration = req.durationSeconds
     }
     if (typeof req.seed === 'number' && isValidSeed(req.seed)) musicInputs.musicSeed = req.seed
-    // Persist the new music composer keys (Phase 4/5): the materialized
-    // sampling snapshot (normalized — plain object, structured-clone safe),
-    // the audio channel paths, and the music-local LoRA pick.
-    if (req.sampling !== undefined) musicInputs.musicSampling = req.sampling === null ? null : normalizeAceStepOverrides(req.sampling)
+    // Persist the materialized sampling snapshot (normalized — plain object,
+    // structured-clone safe) into the family-specific slot; the OTHER slot is
+    // cleared when absent so a family switch can never restore a stale
+    // snapshot (Risk #6). The audio channel paths / music LoRA are ACE-Step
+    // only (D4) and stay untouched here.
+    if (req.sampling !== undefined) {
+      if (isAceMusic) {
+        musicInputs.musicAceMusicSampling = req.sampling === null ? null : normalizeAceMusicOverrides(req.sampling)
+        if (req.sampling !== null) delete musicInputs.musicSampling
+      } else {
+        musicInputs.musicSampling = normalizeAceStepOverrides(req.sampling)
+        if (req.sampling !== null) delete musicInputs.musicAceMusicSampling
+      }
+    }
     if (typeof req.audioInputPath === 'string') {
       if (req.audioInputPath.trim()) musicInputs.musicAudioInput = req.audioInputPath
       else delete musicInputs.musicAudioInput
@@ -2966,45 +3085,78 @@ export function registerIpc(): void {
       log.warn(`[audio] persisting music inputs for session ${req.sessionId} failed: ${(err as Error)?.message ?? err}`)
     }
     // Resolve the EFFECTIVE music sampling (fallback ← sampling.json ← request)
-    // and the route the emission will use — validation below keys on it.
-    // (The family constant is declared just below for the pathFor chain;
-    //  inline the literal here to avoid a use-before-declaration.)
+    // per family. ACE-Step also resolves the route the emission will use —
+    // validation below keys on it.
     const cfg = loadAllConfigs()
     const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
-    const sampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling, detectedBackend)
-    const route = aceStepRouteFor(sampling.task)
+    const aceStepSampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling as AceStepSamplingValues | undefined | null, detectedBackend)
+    const aceMusicSampling = effectiveAceMusicSampling(FAMILY, cfg, req.sampling as AceMusicSamplingValues | undefined | null, detectedBackend)
+    // The family-appropriate effective snapshot — the single `sampling` the
+    // spawn, the spawn paths, and the preview all use.
+    const sampling = isAceMusic ? aceMusicSampling : aceStepSampling
+    const route = isAceMusic ? '' : aceStepRouteFor(aceStepSampling.task)
     // Resolve the audio channel paths (existence-checked; the composer only
     // sends existing paths, but a stale path must not spawn an opaque CLI fail).
+    // ACE Music has NO audio channels (D4) — both stay undefined for it.
     const audioInputPath =
-      typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
+      !isAceMusic && typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
         ? req.audioInputPath.trim()
         : undefined
     const audioReferencePath =
-      typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
+      !isAceMusic && typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
         ? req.audioReferencePath.trim()
         : undefined
-    // Route validation (D3 — user-facing error templates from the plan):
-    // audio_codes SATISFIES the source-input requirement on any audio-requiring
-    // route (ace_step.md line 3 — the lego codes-without-audio case is live,
-    // Risk #16).
-    const hasCodes = typeof sampling.audioCodes === 'string' && sampling.audioCodes.trim() !== ''
-    if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
-      throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
-    }
-    if (route === 'repaint' && (sampling.repaintStart == null || sampling.repaintEnd == null)) {
-      throw new Error('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.')
-    }
-    if (sampling.vaeTileFrames != null && sampling.vaeTileOverlapFrames != null && 2 * sampling.vaeTileOverlapFrames >= sampling.vaeTileFrames) {
-      throw new Error(
-        `VAE tile overlap (${sampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${sampling.vaeTileFrames}).`
-      )
+    if (!isAceMusic) {
+      // Route validation (D3 — user-facing error templates from the plan):
+      // audio_codes SATISFIES the source-input requirement on any audio-requiring
+      // route (ace_step.md line 3 — the lego codes-without-audio case is live,
+      // Risk #16).
+      const hasCodes = typeof aceStepSampling.audioCodes === 'string' && aceStepSampling.audioCodes.trim() !== ''
+      if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
+        throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
+      }
+      if (route === 'repaint' && (aceStepSampling.repaintStart == null || aceStepSampling.repaintEnd == null)) {
+        throw new Error('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.')
+      }
+      if (aceStepSampling.vaeTileFrames != null && aceStepSampling.vaeTileOverlapFrames != null && 2 * aceStepSampling.vaeTileOverlapFrames >= aceStepSampling.vaeTileFrames) {
+        throw new Error(
+          `VAE tile overlap (${aceStepSampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${aceStepSampling.vaeTileFrames}).`
+        )
+      }
+    } else {
+      // ACE Music validation set (plan Phase 4). The backend checks judge the
+      // RESOLVED sampling.backend (post effectiveAceMusicSampling), never the
+      // raw request value.
+      validateAceMusicExecPlan(aceMusicSampling.execPlan)
+      if (aceMusicSampling.streamFramesPerEvent != null) {
+        requireIntInRange('stream_frames_per_event', aceMusicSampling.streamFramesPerEvent, 32, 768)
+      }
+      if (aceMusicSampling.kvCacheAlignment != null) {
+        requireIntInRange('kv_cache_alignment', aceMusicSampling.kvCacheAlignment, 1, 24576)
+      }
+      if (aceMusicSampling.decoderTileFrames != null) {
+        requireIntInRange('decoder_tile_frames', aceMusicSampling.decoderTileFrames, 33, Number.MAX_SAFE_INTEGER)
+      }
+      if (typeof req.durationSeconds === 'number' && Number.isFinite(req.durationSeconds)) {
+        if (req.durationSeconds < 0.08 || req.durationSeconds > 600) {
+          throw new Error(`Duration must be between 0.08 and 600 seconds (got ${req.durationSeconds}).`)
+        }
+      }
+      if (req.seed != null && !isValidSeed(req.seed)) {
+        throw new Error(`Seed must be an integer between 0 and ${SEED_MAX} (got ${String(req.seed)}).`)
+      }
+      if (aceMusicSampling.mode === 'streaming' && aceMusicSampling.pipelineOverlap === true) {
+        throw new Error('pipeline_overlap is an offline CUDA-only option and cannot be enabled in streaming mode.')
+      }
+      warnAceMusicDirectOutputConv(aceMusicSampling)
     }
     // Resolve the music-local LoRA adapter (D6/Risk #5): a single SafeTensors
     // FILE or PEFT DIRECTORY path from session.inputs.musicLora. A stale path
     // (no longer on disk) OMITS the flag + warns — never hard-fails; the
     // whitelist stores paths verbatim (staleness is a resolve-time concern).
+    // ACE Music has no LoRA support (D4) — never resolved for it.
     let musicLoraPath: string | undefined
-    const savedLora = session?.inputs?.musicLora?.path
+    const savedLora = isAceMusic ? undefined : session?.inputs?.musicLora?.path
     if (typeof savedLora === 'string' && savedLora.trim()) {
       if (existsSync(savedLora.trim())) musicLoraPath = savedLora.trim()
       else {
@@ -3016,8 +3168,6 @@ export function registerIpc(): void {
         }
       }
     }
-    // The family constant for the pathFor resolution below.
-    const FAMILY = 'ace_step_1_5'
     // Resolve the self-contained GGUF through the family-scoped pathFor chain
     // with the expectUrl collision-hardening gate (family pinned for v1 — the
     // only music family; see plan Phase 6).
@@ -3082,19 +3232,20 @@ export function registerIpc(): void {
     // Hand the RESOLVED payload to the spawn: the effective sampling snapshot,
     // the existence-checked audio paths, and the music LoRA pick (omitted when
     // stale). The renderer's raw req fields are overridden wholesale — the
-    // resolved values are authoritative for emission.
+    // resolved values are authoritative for emission. ACE Music gets NO audio
+    // channels / LoRA (D4) — those fields stay undefined/null for it.
     const resolvedReq: AudioGenerationRequest = {
       ...req,
       sampling,
       audioInputPath,
       audioReferencePath,
-      musicLora: musicLoraPath,
-      musicLoraScale: session?.inputs?.musicLoraScale ?? null
+      musicLora: isAceMusic ? undefined : musicLoraPath,
+      musicLoraScale: !isAceMusic ? session?.inputs?.musicLoraScale ?? null : null
     }
     const gen = audiocpp.generate(binary, resolvedReq, {
       model: modelPath,
       // The resolved sampling's backend is authoritative ('auto' was already
-      // replaced with the detected token in effectiveAceStepSampling); the
+      // replaced with the detected token in effectiveAce*Sampling); the
       // detected token is the fallback for any path that skips resolution.
       backend: sampling.backend || detectedBackend,
       output: outputPath
@@ -3157,38 +3308,70 @@ export function registerIpc(): void {
   ipcMain.handle('audio:preview', async (_e, req: AudioGenerationRequest): Promise<{ binary: string; args: string[]; command: string }> => {
     const cfg = loadAllConfigs()
     const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
-    const sampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling, detectedBackend)
-    const route = aceStepRouteFor(sampling.task)
+    // Same family resolution + effective-sampling dispatch + validation set
+    // as audio:generate (parity rule): the debug command line must match the
+    // spawn flag-for-flag.
+    const FAMILY = resolveMusicFamily(req.diffusionType)
+    const isAceMusic = FAMILY === 'ace_music'
+    const aceStepSampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling as AceStepSamplingValues | undefined | null, detectedBackend)
+    const aceMusicSampling = effectiveAceMusicSampling(FAMILY, cfg, req.sampling as AceMusicSamplingValues | undefined | null, detectedBackend)
+    const sampling = isAceMusic ? aceMusicSampling : aceStepSampling
+    const route = isAceMusic ? '' : aceStepRouteFor(aceStepSampling.task)
     const audioInputPath =
-      typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
+      !isAceMusic && typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
         ? req.audioInputPath.trim()
         : undefined
     const audioReferencePath =
-      typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
+      !isAceMusic && typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
         ? req.audioReferencePath.trim()
         : undefined
-    const hasCodes = typeof sampling.audioCodes === 'string' && sampling.audioCodes.trim() !== ''
-    if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
-      throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
-    }
-    if (route === 'repaint' && (sampling.repaintStart == null || sampling.repaintEnd == null)) {
-      throw new Error('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.')
-    }
-    if (sampling.vaeTileFrames != null && sampling.vaeTileOverlapFrames != null && 2 * sampling.vaeTileOverlapFrames >= sampling.vaeTileFrames) {
-      throw new Error(
-        `VAE tile overlap (${sampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${sampling.vaeTileFrames}).`
-      )
+    if (!isAceMusic) {
+      const hasCodes = typeof aceStepSampling.audioCodes === 'string' && aceStepSampling.audioCodes.trim() !== ''
+      if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
+        throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
+      }
+      if (route === 'repaint' && (aceStepSampling.repaintStart == null || aceStepSampling.repaintEnd == null)) {
+        throw new Error('The repaint route requires a repaint window. Set the start and end seconds in Music sampling.')
+      }
+      if (aceStepSampling.vaeTileFrames != null && aceStepSampling.vaeTileOverlapFrames != null && 2 * aceStepSampling.vaeTileOverlapFrames >= aceStepSampling.vaeTileFrames) {
+        throw new Error(
+          `VAE tile overlap (${aceStepSampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${aceStepSampling.vaeTileFrames}).`
+        )
+      }
+    } else {
+      validateAceMusicExecPlan(aceMusicSampling.execPlan)
+      if (aceMusicSampling.streamFramesPerEvent != null) {
+        requireIntInRange('stream_frames_per_event', aceMusicSampling.streamFramesPerEvent, 32, 768)
+      }
+      if (aceMusicSampling.kvCacheAlignment != null) {
+        requireIntInRange('kv_cache_alignment', aceMusicSampling.kvCacheAlignment, 1, 24576)
+      }
+      if (aceMusicSampling.decoderTileFrames != null) {
+        requireIntInRange('decoder_tile_frames', aceMusicSampling.decoderTileFrames, 33, Number.MAX_SAFE_INTEGER)
+      }
+      if (typeof req.durationSeconds === 'number' && Number.isFinite(req.durationSeconds)) {
+        if (req.durationSeconds < 0.08 || req.durationSeconds > 600) {
+          throw new Error(`Duration must be between 0.08 and 600 seconds (got ${req.durationSeconds}).`)
+        }
+      }
+      if (req.seed != null && !isValidSeed(req.seed)) {
+        throw new Error(`Seed must be an integer between 0 and ${SEED_MAX} (got ${String(req.seed)}).`)
+      }
+      if (aceMusicSampling.mode === 'streaming' && aceMusicSampling.pipelineOverlap === true) {
+        throw new Error('pipeline_overlap is an offline CUDA-only option and cannot be enabled in streaming mode.')
+      }
+      warnAceMusicDirectOutputConv(aceMusicSampling)
     }
     const session = sessions.get(req.sessionId)
     let musicLoraPath: string | undefined
-    const savedLora = session?.inputs?.musicLora?.path
+    const savedLora = isAceMusic ? undefined : session?.inputs?.musicLora?.path
     if (typeof savedLora === 'string' && savedLora.trim() && existsSync(savedLora.trim())) musicLoraPath = savedLora.trim()
     const modelPath = models.pathFor(
       'diffusion',
       req.model,
       req.modelProvider,
-      'ace_step_1_5',
-      expectUrlFor('diffusion', 'ace_step_1_5', req.modelProvider, req.model)
+      FAMILY,
+      expectUrlFor('diffusion', FAMILY, req.modelProvider, req.model)
     )
     const binary = findAudioCliBinary()
     if (!binary) throw new Error('Audio runtime is not installed.')
@@ -3197,8 +3380,8 @@ export function registerIpc(): void {
       sampling,
       audioInputPath,
       audioReferencePath,
-      musicLora: musicLoraPath,
-      musicLoraScale: session?.inputs?.musicLoraScale ?? null
+      musicLora: isAceMusic ? undefined : musicLoraPath,
+      musicLoraScale: !isAceMusic ? session?.inputs?.musicLoraScale ?? null : null
     }
     const args = buildAudioArgs(resolvedReq, {
       model: modelPath,

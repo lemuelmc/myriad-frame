@@ -1538,8 +1538,16 @@ export interface SessionInputs {
   /** materialized ACE-Step sampling snapshot (MusicSamplingDialog Save —
    *  sampling.json defaults ⊕ user edits, route-ineligible keys stripped);
    *  null clears. Duration/seed are NOT part of it (musicDuration/musicSeed
-   *  above — D1 single storage). */
+   *  above — D1 single storage). Sibling of musicAceMusicSampling — a session's
+   *  family is fixed at model selection, so in practice only one is ever
+   *  populated; the OTHER slot is cleared when the family changes (Risk #6). */
   musicSampling?: AceStepSamplingValues | null
+  /** materialized ACE Music sampling snapshot (MusicSamplingDialog Save —
+   *  ace_music descriptor defaults ⊕ user edits); null clears. Sibling slot of
+   *  musicSampling (plans/ace-music-sampling-support.md D2) — an ACE-Step
+   *  snapshot and an ACE Music snapshot never overwrite each other; the OTHER
+   *  slot is cleared when the session's family changes (Risk #6). */
+  musicAceMusicSampling?: AceMusicSamplingValues | null
   /** source-audio WAV path (route-dependent `--audio`); non-empty existing
    *  path stores, empty clears (musicLyrics' clear semantics) */
   musicAudioInput?: string
@@ -1953,10 +1961,12 @@ export interface AudioGenerationRequest {
   modelProvider?: string
   /** the hub.json diffusion entry's `name` (e.g. 'audio_cpp_ace_step1_5_turbo') — pins the EXACT entry */
   diffusionName?: string
-  /** resolved effective ACE-Step sampling payload (plans/ace-step-sampling-support.md D1) —
-   *  the audio handler resolves it through effectiveAceStepSampling() and hands it to
-   *  buildAudioArgs; duration/seed are NOT part of it (top-level fields above, D1). */
-  sampling?: AceStepSamplingValues
+  /** resolved effective sampling payload — ACE-Step (plans/ace-step-sampling-support.md D1)
+   *  or ACE Music (plans/ace-music-sampling-support.md D2). The audio handler picks the
+   *  normalizer/merge by `diffusionType` (ace_music ⇒ effectiveAceMusicSampling +
+   *  buildAceMusicArgs) and hands it to buildAudioArgs; duration/seed are NOT part of
+   *  it (top-level fields above, D1). */
+  sampling?: AceStepSamplingValues | AceMusicSamplingValues
   /** source audio WAV for route-dependent `--audio` (complete-optional / lego-extract-cover-cover-nofsq-repaint-required; text2music never emits it) */
   audioInputPath?: string
   /** timbre conditioning WAV → `--request-option reference_audio=<wav>` (every route, independent of source audio) */
@@ -2387,6 +2397,197 @@ export function normalizeAceStepOverrides(
   if (p.plannerFusedProjections !== undefined) set('plannerFusedProjections', normalizeAceStepTri(p.plannerFusedProjections))
   if (p.plannerF16Decode !== undefined) set('plannerF16Decode', normalizeAceStepTri(p.plannerF16Decode))
   if (p.plannerIndependentCfgPrefill !== undefined) set('plannerIndependentCfgPrefill', normalizeAceStepTri(p.plannerIndependentCfgPrefill))
+  return deepFreezeAceStep(out)
+}
+
+// ---------- ACE Music sampling (plans/ace-music-sampling-support.md Phase 2) ----------
+
+/**
+ * Flat-scalar ACE Music V1 Flash sampling payload — a DEDICATED type, NOT an
+ * extension of AceStepSamplingValues (D2: the two vocabularies overlap by name
+ * only and diverge everywhere else — route/repaint/planner/LoRA vs
+ * streaming/decoder/loop_depth). Same merge semantics as the ACE-Step type:
+ * absent keys inherit, present keys (incl null) override.
+ *
+ * Deliberately ABSENT:
+ * - bpm / keyscale / timeSignature — ACE-Step-exclusive metadata, confirmed
+ *   unsupported for ACE Music (Phase 1).
+ * - ditAttention — ACE Music has no attention session option.
+ * - audio channels / LoRA (D4) — no such CLI options for ace_music.
+ * - duration / seed — top-level AudioGenerationRequest fields (D5).
+ */
+export interface AceMusicSamplingValues {
+  /** audiocpp_cli `--backend` token: 'auto' = app-side detection (audioBackendFor),
+   *  'best' = CLI auto-select, or an explicit cpu/cuda/vulkan/metal. */
+  backend?: string | null
+  /** diffusion solver intervals (→ --request-option num_inference_steps) */
+  steps?: number | null
+  /** diffusion integration method (→ --request-option sampler_mode; ab3 | euler) */
+  sampler?: string | null
+  /** lyric language code (→ --request-option language); free text */
+  language?: string | null
+  /** visits to the shared language-model core (→ --request-option loop_depth; 1 | 2 | 3) */
+  loopDepth?: number | null
+  /** generate an ABC score before music tokens (→ --request-option generate_score;
+   *  emit when true only — false is the CLI default) */
+  generateScore?: boolean | null
+  /** generation mode (→ --mode; offline | streaming). Descriptor key is the
+   *  family-qualified `ace_music_mode` (D7 — `mode` collides with the
+   *  family-level generation-mode marker); null/'offline' ⇒ no --mode echo. */
+  mode?: string | null
+  /** streaming render window policy (→ --request-option stream_chunk_policy;
+   *  fixed | grow — streaming-only) */
+  streamChunkPolicy?: string | null
+  /** streaming render window in music frames, 32–768 (→ --request-option
+   *  stream_frames_per_event; streaming-only) */
+  streamFramesPerEvent?: number | null
+  /** language-model weight type (→ --session-option llm_weight_type) */
+  llmWeightType?: string | null
+  /** DiT weight type (→ --session-option dit_weight_type) */
+  ditWeightType?: string | null
+  /** text-encoder weight type (→ --session-option text_encoder_weight_type) */
+  textEncoderWeightType?: string | null
+  /** VAE weight type (→ --session-option vae_weight_type; native | f16 | f32 —
+   *  F32 requires exec_plan decoder impl ggml) */
+  vaeWeightType?: string | null
+  /** AR KV capacity alignment, integer 1–24576 (→ --session-option
+   *  kv_cache_alignment); padding can change generated tokens */
+  kvCacheAlignment?: number | null
+  /** perf preset (→ --session-option perf_mode; off | cuda_perf) — cuda_perf
+   *  presets packed projections + (offline CUDA only) pipeline overlap */
+  perfMode?: string | null
+  /** pack LM input projections at load (→ --session-option packed_projections);
+   *  can change generated tokens; emit when true only */
+  packedProjections?: boolean | null
+  /** overlap token generation with window rendering (→ --session-option
+   *  pipeline_overlap); REQUIRES offline CUDA — emit when true only */
+  pipelineOverlap?: boolean | null
+  /** implicit GEMM for the GGML decoder (→ --session-option decoder_implicit_gemm);
+   *  CLI default TRUE, so `false` is meaningful — the builder guards this key
+   *  with != null and emits BOTH literals (never fold into emit-when-true) */
+  decoderImplicitGemm?: boolean | null
+  /** direct convolution for the final 7×7 layer (→ --session-option
+   *  decoder_direct_output_conv); requires CUDA + exec_plan decoder impl ggml;
+   *  emit when true only */
+  decoderDirectOutputConv?: boolean | null
+  /** decoder tile length including overlap, integer 33–128 (→ --session-option
+   *  decoder_tile_frames); capped at 64 by mem_saver */
+  decoderTileFrames?: number | null
+  /** VRAM mem saver (→ --session-option mem_saver); emit when true only */
+  memSaver?: boolean | null
+  /** escape-hatch execution-plan JSON STRING (→ --session-option exec_plan);
+   *  free text validated as JSON at save/validate time, emitted verbatim
+   *  (never re-quoted — D6) */
+  execPlan?: string | null
+}
+
+/**
+ * sampling.json descriptor key → canonical `AceMusicSamplingValues` field name
+ * (the D1a single translation table for the ace_music family).
+ *
+ * EXCLUDED deliberately:
+ * - `audio_bpm` / `audio_key_scale` / `audio_time_signature` — show:false
+ *   documentation-only descriptor entries; no field mapping, so they never
+ *   reach the values payload or the emission site (confirmed unsupported).
+ * - `mode` (the family-level generation-mode marker) and `diffusion_behavior`
+ *   — reserved config keys; the --mode option's descriptor key is the
+ *   family-qualified `ace_music_mode` (D7).
+ */
+export const ACE_MUSIC_SAMPLING_KEY_MAP: Record<string, keyof AceMusicSamplingValues> = {
+  backend: 'backend',
+  steps: 'steps',
+  sampler: 'sampler',
+  language: 'language',
+  loop_depth: 'loopDepth',
+  generate_score: 'generateScore',
+  ace_music_mode: 'mode',
+  stream_chunk_policy: 'streamChunkPolicy',
+  stream_frames_per_event: 'streamFramesPerEvent',
+  llm_weight_type: 'llmWeightType',
+  dit_weight_type: 'ditWeightType',
+  text_encoder_weight_type: 'textEncoderWeightType',
+  vae_weight_type: 'vaeWeightType',
+  kv_cache_alignment: 'kvCacheAlignment',
+  perf_mode: 'perfMode',
+  packed_projections: 'packedProjections',
+  pipeline_overlap: 'pipelineOverlap',
+  decoder_implicit_gemm: 'decoderImplicitGemm',
+  decoder_direct_output_conv: 'decoderDirectOutputConv',
+  decoder_tile_frames: 'decoderTileFrames',
+  mem_saver: 'memSaver',
+  exec_plan: 'execPlan'
+}
+
+/**
+ * All-null ACE Music fallback ("auto = let the CLI decide") — the completion
+ * base for the effectiveAceMusicSampling() merge chain. Non-null descriptor
+ * defaults (steps 15, sampler ab3, loop_depth 2, …) surface in the DIALOG from
+ * sampling.json, not from this fallback (same rule as ACE_STEP_FALLBACK).
+ */
+export const ACE_MUSIC_FALLBACK: AceMusicSamplingValues = {
+  backend: null,
+  steps: null,
+  sampler: null,
+  language: null,
+  loopDepth: null,
+  generateScore: null,
+  mode: null,
+  streamChunkPolicy: null,
+  streamFramesPerEvent: null,
+  llmWeightType: null,
+  ditWeightType: null,
+  textEncoderWeightType: null,
+  vaeWeightType: null,
+  kvCacheAlignment: null,
+  perfMode: null,
+  packedProjections: null,
+  pipelineOverlap: null,
+  decoderImplicitGemm: null,
+  decoderDirectOutputConv: null,
+  decoderTileFrames: null,
+  memSaver: null,
+  execPlan: null
+}
+
+/**
+ * Normalize a raw ACE Music sampling payload (mirror of
+ * normalizeAceStepOverrides): valid values stored as-is, 'none'/empty/invalid →
+ * null, absent keys keep the previous value so partial patches merge.
+ * Returns a FRESH PLAIN frozen object (structured-clone safe).
+ *
+ * NOT copied from the ACE-Step normalizer: the weight_type/planner_weight_type
+ * `native`-stripping lines — ACE Music accepts `native` on ALL FOUR weight-type
+ * keys, so they normalize like perfMode ('none' → null only).
+ */
+export function normalizeAceMusicOverrides(
+  patch: Partial<AceMusicSamplingValues> | null | undefined,
+  prev?: AceMusicSamplingValues | null
+): AceMusicSamplingValues {
+  // JSON round-trip FIRST so any reactive Proxy in `prev`/`patch` is replaced
+  // with plain data before the spread copies it (DataCloneError guard).
+  const base = JSON.parse(JSON.stringify(prev ?? {})) as AceMusicSamplingValues
+  const out: AceMusicSamplingValues = { ...base }
+  const p = JSON.parse(JSON.stringify(patch ?? {})) as Partial<AceMusicSamplingValues>
+  const set = <K extends keyof AceMusicSamplingValues>(key: K, v: AceMusicSamplingValues[K] | null): void => {
+    ;(out as Record<string, unknown>)[key] = v
+  }
+  // strings ('none' ⇒ null — inherit/unset semantics): backend, sampler,
+  // language, mode, streamChunkPolicy, the four weight types (native is VALID
+  // here — no stripping), perfMode, execPlan (free-text JSON string, trim only).
+  for (const key of ['backend', 'sampler', 'language', 'mode', 'streamChunkPolicy', 'llmWeightType', 'ditWeightType', 'textEncoderWeightType', 'vaeWeightType', 'perfMode', 'execPlan'] as const) {
+    if (p[key] !== undefined) {
+      const s = normalizeAceStepStr(p[key])
+      set(key, s && s !== 'none' ? s : null)
+    }
+  }
+  // numbers (any finite; the range/integer checks live in Phase 4 validation):
+  for (const key of ['steps', 'loopDepth', 'streamFramesPerEvent', 'kvCacheAlignment', 'decoderTileFrames'] as const) {
+    if (p[key] !== undefined) set(key, normalizeAceStepNum(p[key]))
+  }
+  // booleans (accept boolean + "true"/"false" strings; 'none' ⇒ null):
+  for (const key of ['generateScore', 'packedProjections', 'pipelineOverlap', 'decoderImplicitGemm', 'decoderDirectOutputConv', 'memSaver'] as const) {
+    if (p[key] !== undefined) set(key, normalizeAceStepMemSaver(p[key]))
+  }
   return deepFreezeAceStep(out)
 }
 

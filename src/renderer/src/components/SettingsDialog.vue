@@ -3193,6 +3193,15 @@ onMounted(async () => {
                     Download
                   </button>
                   <button
+                    v-if="v.installed"
+                    class="dl-btn"
+                    :disabled="settingsStore.downloadsPaused || !audioRuntimeKey"
+                    :title="settingsStore.downloadsPaused ? 'Downloads are paused' : !audioRuntimeKey ? 'No runtime for this platform' : 'Re-download this runtime version'"
+                    @click="downloadAudioRuntime(v.version)"
+                  >
+                    Re-download
+                  </button>
+                  <button
                     class="set-default"
                     :class="{ active: selectedAudioVersion === v.version }"
                     :disabled="!v.installed"

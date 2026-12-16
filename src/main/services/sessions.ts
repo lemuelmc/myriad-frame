@@ -7,7 +7,7 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { SCHEDULER_MODEL_DEFAULT, isValidSeed, normalizeAceStepOverrides } from '@shared/types'
+import { SCHEDULER_MODEL_DEFAULT, isValidSeed, normalizeAceMusicOverrides, normalizeAceStepOverrides } from '@shared/types'
 import type { AdetailerSettings, ChatMessage, LoraApplyMode, Session, SessionControlNet, SessionInputs, SessionIpAdapter, SessionLora } from '@shared/types'
 import { dataRoot } from './data'
 
@@ -326,9 +326,12 @@ export function createSessionsService(): SessionsService {
     } else if (patch.controlNet && typeof patch.controlNet === 'object') {
       merged.controlNet = patch.controlNet as SessionControlNet
     }
-    // Music composer fields (plans/audio-cpp-text-to-music.md Phase 7):
+    // Music composer fields (plans/audio-cpp-text-to-music.md Phase 7 +
+    // plans/ace-music-sampling-support.md Phase 5):
     // - musicLyrics: non-empty trimmed string stores; '' / whitespace CLEARS.
-    // - musicDuration: finite number > 0 stores (floored); -1 (the auto
+    // - musicDuration: finite number > 0 stores AS-IS (no floor — ACE Music
+    //   durations are floats in [0.08, 600]; the ACE-Step BUILDER floors its
+    //   own emission, so storage stays family-agnostic); -1 (the ACE-Step auto
     //   sentinel) or '' / null / invalid CLEARS (absent ⇒ auto anyway).
     // - musicSeed: finite integer in [0, SEED_MAX] stores (floored); null /
     //   invalid CLEARS (absent ⇒ random every run, the sampling-seed rule).
@@ -339,7 +342,7 @@ export function createSessionsService(): SessionsService {
     }
     if (patch.musicDuration !== undefined) {
       if (typeof patch.musicDuration === 'number' && Number.isFinite(patch.musicDuration) && patch.musicDuration > 0) {
-        merged.musicDuration = Math.floor(patch.musicDuration)
+        merged.musicDuration = patch.musicDuration
       } else {
         delete merged.musicDuration
       }
@@ -348,19 +351,34 @@ export function createSessionsService(): SessionsService {
       if (isValidSeed(patch.musicSeed)) merged.musicSeed = Math.floor(patch.musicSeed)
       else delete merged.musicSeed
     }
-    // Music sampling keys (plans/ace-step-sampling-support.md Phase 5):
+    // Music sampling keys (plans/ace-step-sampling-support.md Phase 5 +
+    // plans/ace-music-sampling-support.md Phase 5):
     // - musicSampling: null CLEARS; object → normalizeAceStepOverrides (strict
     //   whitelist — valid values stored as-is, present-but-empty/invalid →
     //   null, absent keys keep previous; the image sampling pattern).
+    // - musicAceMusicSampling: the ACE Music sibling slot, same shape via
+    //   normalizeAceMusicOverrides. A family change in the patch CLEARS the
+    //   other family's slot so a stale snapshot never feeds the wrong send
+    //   (Risk #6 mitigation).
     // - musicAudioInput / musicAudioReference: non-empty existing-path string
     //   stores; empty CLEARS (musicLyrics' clear semantics).
     // - musicLora: { path } object stores the path VERBATIM (no save-time
     //   existence check — staleness is handled at resolve time in the audio
     //   handler); null CLEARS. musicLoraScale: finite number or null.
+    if (patch.family === 'ace_music') {
+      if (patch.musicSampling !== undefined) delete merged.musicSampling
+    } else if (patch.family === 'ace_step_1_5' && patch.model !== undefined) {
+      if (patch.musicAceMusicSampling !== undefined) delete merged.musicAceMusicSampling
+    }
     if (patch.musicSampling === null) {
       delete merged.musicSampling
     } else if (patch.musicSampling && typeof patch.musicSampling === 'object') {
       merged.musicSampling = normalizeAceStepOverrides(patch.musicSampling, merged.musicSampling)
+    }
+    if (patch.musicAceMusicSampling === null) {
+      delete merged.musicAceMusicSampling
+    } else if (patch.musicAceMusicSampling && typeof patch.musicAceMusicSampling === 'object') {
+      merged.musicAceMusicSampling = normalizeAceMusicOverrides(patch.musicAceMusicSampling, merged.musicAceMusicSampling)
     }
     if (typeof patch.musicAudioInput === 'string') {
       const t = patch.musicAudioInput.trim()

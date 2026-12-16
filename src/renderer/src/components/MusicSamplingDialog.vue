@@ -7,16 +7,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
+  ACE_MUSIC_FALLBACK,
+  ACE_MUSIC_SAMPLING_KEY_MAP,
   ACE_STEP_FALLBACK,
   ACE_STEP_ROUTE_ELIGIBILITY,
   ACE_STEP_SAMPLING_KEY_MAP,
   SEED_MAX,
   isValidSeed,
+  normalizeAceMusicOverrides,
   normalizeAceStepOverrides
 } from '@shared/types'
-import type { AceStepSamplingValues } from '@shared/types'
+import type { AceMusicSamplingValues, AceStepSamplingValues } from '@shared/types'
 import { useAppStore } from '../stores/app'
 import { useSessionsStore } from '../stores/sessions'
+import { toast } from '../toast'
 
 /**
  * Music sampling dialog (plans/ace-step-sampling-support.md Phase 6) — the
@@ -29,13 +33,14 @@ import { useSessionsStore } from '../stores/sessions'
  * DIRECTLY to musicDuration / musicSeed and are never folded into the
  * snapshot (D1/D7).
  */
-const props = defineProps<{ sessionName: string }>()
+const props = defineProps<{ sessionName: string; family?: 'ace_music' | 'ace_step_1_5' }>()
 const emit = defineEmits<{
-  save: [snapshot: AceStepSamplingValues | null]
+  save: [snapshot: AceStepSamplingValues | AceMusicSamplingValues | null]
   /** direct-writes for the composer-owned fields (D1/D7 single storage) */
   seed: [seed: number | null]
   duration: [duration: number | null]
-  /** music-local LoRA pick (D6 — musicLora.path + musicLoraScale single storage) */
+  /** music-local LoRA pick (D6 — musicLora.path + musicLoraScale single storage;
+   *  SUPPRESSED for ace_music — D4) */
   lora: [pick: { path: string; scale: number | null }]
   close: []
 }>()
@@ -50,12 +55,19 @@ const sessionsStore = useSessionsStore()
 const FAMILY = 'ace_step_1_5'
 const FAMILY_ALT = 'ace_step1_5'
 
-/** Descriptor entries for ace_step_1_5 (untyped JSON passthrough). Falls back
- *  to the literal 'ace_step1_5' key when the active sampling config uses the
- *  hub family's 'ace_step_1_5' spelling — both spellings exist app-side
+/** Family discriminator: the prop wins; without it, the session's persisted
+ *  family decides (the composer sets inputs.family on model selection). */
+const isAceMusic = computed(
+  () => props.family === 'ace_music' || (props.family == null && sessionsStore.active?.inputs?.family === 'ace_music')
+)
+
+/** Descriptor entries for the active family (untyped JSON passthrough). Falls
+ *  back to the literal 'ace_step1_5' key when the active sampling config uses
+ *  the hub family's 'ace_step_1_5' spelling — both spellings exist app-side
  *  (sampling.json descriptor key vs hub model_families name). */
 const entry = computed<Record<string, Record<string, any>> | null>(() => {
   const cfg = appStore.configs?.sampling as unknown as Record<string, Record<string, any>> | undefined
+  if (isAceMusic.value) return cfg?.['ace_music'] ?? null
   return cfg?.[FAMILY] ?? cfg?.[FAMILY_ALT] ?? null
 })
 
@@ -89,7 +101,10 @@ function routeFor(task: string | null | undefined): string {
 }
 
 // ---------- draft ----------
-const draft = reactive<AceStepSamplingValues>({ ...ACE_STEP_FALLBACK })
+// One draft holds EITHER shape; onMounted seeds it from the family's own key
+// map + fallback + persisted snapshot, and save() branches on isAceMusic, so
+// only the matching half of the fields is ever read/written.
+const draft = reactive<AceStepSamplingValues & AceMusicSamplingValues>({ ...ACE_STEP_FALLBACK })
 const showAdvanced = ref(false)
 
 // Seed row — LIVE-synced with the composer's seed controls (both views share
@@ -197,7 +212,10 @@ watch(
 // Live-mirrored with the composer's duration input through the shared
 // session.inputs.musicDuration storage (same pattern as the seed row above).
 const durationInput = ref<number | null>(null)
-const durationVisible = computed(() => routeFor(draft.task) === 'text2music')
+// Family-aware visibility: always visible for ace_music (an ACE Music snapshot
+// has no `task`, so the route gate would silently vanish the row); route-gated
+// for ACE-Step (text2music only — D7).
+const durationVisible = computed(() => (isAceMusic.value ? true : routeFor(draft.task) === 'text2music'))
 /** Emit the current duration toward the composer (shared storage write),
  *  recording it in the echo guard so the composer's watcher skips its own
  *  write-back. Invalid intermediate values are ignored (Save's clamp stays
@@ -211,7 +229,10 @@ watch(durationInput, (v) => {
   if (syncing) return
   // Live mirror of the numeric input into the shared persisted value, so the
   // composer's duration field updates while the dialog is open.
-  if (typeof v === 'number' && v > 0) emitDuration(Math.floor(v))
+  // The ACE-Step builder floors its own emission; ace_music durations are
+  // fractional (0.08–600). This watch is ONE of THREE floor sites (the two
+  // save() emits below are the others) — all family-aware.
+  if (typeof v === 'number' && v > 0) emitDuration(isAceMusic.value ? v : Math.floor(v))
 })
 
 // LoRA (music-local single-adapter pick, D6 — NOT the image inputs.lora dir).
@@ -256,7 +277,40 @@ function save(): void {
   // Materialized snapshot: the draft was seeded from the merged descriptor
   // (sampling.json defaults ⊕ the session's previous snapshot) and carries the
   // user's edits on top — every Save re-grounds the session in the CURRENT
-  // sampling.json. Route-ineligible keys are STRIPPED (a route switch must not
+  // sampling.json. Save only NORMALIZES the draft (the re-grounding happens on
+  // the draft's seeding source — no extra merge here).
+  // Seed / duration write DIRECTLY to their own inputs (D1/D7 — never into
+  // the snapshot); the LoRA pick persists as musicLora / musicLoraScale
+  // (single-storage, D6 — never inside the snapshot either). The seed is
+  // already live-synced (emitSeed mirrors every valid edit); Save re-emits
+  // the CLAMPED value so out-of-range input is normalized on the way out.
+  if (isAceMusic.value) {
+    // ACE Music: no routes, no task field, no LoRA (D4). exec_plan free text
+    // is JSON-validated CLIENT-SIDE here (main-side Phase 4 re-validates), so
+    // a malformed plan surfaces immediately instead of at generate time.
+    const execPlan = typeof draft.execPlan === 'string' ? draft.execPlan.trim() : ''
+    if (execPlan) {
+      try {
+        JSON.parse(execPlan)
+      } catch {
+        toast('exec_plan is not valid JSON — fix it or clear the field before saving.', 'error')
+        return
+      }
+    }
+    const snapshot: AceMusicSamplingValues = { ...draft }
+    const normalized = normalizeAceMusicOverrides(snapshot, ACE_MUSIC_FALLBACK)
+    if (seedMode.value === 'fixed' && isValidSeed(seedInput.value)) {
+      emitSeed(Math.min(Math.floor(seedInput.value as number), SEED_MAX))
+    }
+    // No floor for ace_music (fractional durations, 0.08–600) — the OTHER of
+    // the THREE family-aware floor sites.
+    const dur = durationVisible.value && typeof durationInput.value === 'number' && durationInput.value > 0 ? durationInput.value : null
+    emit('duration', dur)
+    lastEmittedDuration = dur
+    emit('save', normalized)
+    return
+  }
+  // ACE-Step: route-ineligible keys are STRIPPED (a route switch must not
   // carry stale values for hidden rows) — derived from the SAME eligibility
   // map the rows read; the virtual audioInput/audioReference channel keys are
   // SKIPPED (not snapshot fields; the composer chips persist independently).
@@ -268,11 +322,6 @@ function save(): void {
     if (!ok) delete (snapshot as Record<string, unknown>)[field]
   }
   const normalized = normalizeAceStepOverrides(snapshot, ACE_STEP_FALLBACK)
-  // Seed / duration write DIRECTLY to their own inputs (D1/D7 — never into
-  // the snapshot); the LoRA pick persists as musicLora / musicLoraScale
-  // (single-storage, D6 — never inside the snapshot either). The seed is
-  // already live-synced (emitSeed mirrors every valid edit); Save re-emits
-  // the CLAMPED value so out-of-range input is normalized on the way out.
   if (seedMode.value === 'fixed' && isValidSeed(seedInput.value)) {
     emitSeed(Math.min(Math.floor(seedInput.value as number), SEED_MAX))
   }
@@ -299,26 +348,42 @@ onMounted(async () => {
   await nextTick()
   const e = entry.value
   if (!e) return
-  const saved = sessionsStore.active?.inputs?.musicSampling
+  const ace = isAceMusic.value
   // Seed the draft from the merged descriptor defaults (sampling.json) ⊕ the
   // saved snapshot — the re-grounding pattern: an app update that changes the
-  // defaults is picked up on the next Save.
-  for (const [jsonKey, field] of Object.entries(ACE_STEP_SAMPLING_KEY_MAP)) {
+  // defaults is picked up on the next Save. Each family reads its OWN snapshot
+  // slot (musicAceMusicSampling vs musicSampling) through its own key map.
+  const saved = ace
+    ? sessionsStore.active?.inputs?.musicAceMusicSampling
+    : sessionsStore.active?.inputs?.musicSampling
+  const keyMap = ace
+    ? (ACE_MUSIC_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+    : (ACE_STEP_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+  for (const [jsonKey, field] of Object.entries(keyMap)) {
     const desc = e[jsonKey] as { default?: unknown } | undefined
     if (!desc || !('default' in desc)) continue
     const raw = saved && Object.prototype.hasOwnProperty.call(saved, field) ? (saved as Record<string, unknown>)[field] : desc.default
     ;(draft as Record<string, unknown>)[field] = raw ?? null
   }
-  if (!draft.task) draft.task = 'text_to_music'
+  if (ace) {
+    // Clear the OTHER family's fields so a cross-family reopen never carries
+    // stale values into the snapshot (Risk #6 — the draft is union-typed and
+    // save() spreads it wholesale).
+    for (const f of Object.values(ACE_STEP_SAMPLING_KEY_MAP)) {
+      if (!(f in ACE_MUSIC_SAMPLING_KEY_MAP)) delete (draft as Record<string, unknown>)[f]
+    }
+  }
+  if (!ace && !draft.task) draft.task = 'text_to_music'
   // Seed row: live-synced with the composer's seed controls (single shared
   // storage — session.inputs.musicSeed).
   syncSeed()
-  // Duration row (text2music only): the composer's persisted musicDuration.
+  // Duration row (ACE-Step: text2music only): the composer's persisted
+  // musicDuration.
   const storedDur = sessionsStore.active?.inputs?.musicDuration
   durationInput.value = typeof storedDur === 'number' && storedDur > 0 ? storedDur : null
-  // LoRA row: the music-local adapter pick (D6).
-  loraPath.value = sessionsStore.active?.inputs?.musicLora?.path ?? ''
-  loraScale.value = typeof sessionsStore.active?.inputs?.musicLoraScale === 'number' ? sessionsStore.active!.inputs!.musicLoraScale as number : null
+  // LoRA row: the music-local adapter pick (D6 — ACE-Step only).
+  loraPath.value = ace ? '' : sessionsStore.active?.inputs?.musicLora?.path ?? ''
+  loraScale.value = ace ? null : typeof sessionsStore.active?.inputs?.musicLoraScale === 'number' ? sessionsStore.active!.inputs!.musicLoraScale as number : null
 })
 
 onBeforeUnmount(() => {
@@ -336,18 +401,45 @@ onBeforeUnmount(() => {
       </header>
 
       <div class="dialog-body">
-        <p class="faint">ACE-Step sampling for this session — Reset to clear. Route-conditional rows appear per the selected route.</p>
+        <p class="faint">{{ isAceMusic ? 'ACE Music sampling for this session — Reset to clear.' : 'ACE-Step sampling for this session — Reset to clear. Route-conditional rows appear per the selected route.' }}</p>
 
-        <!-- Route selector (audio_task choices) — top row; drives every
+        <!-- Route selector (audio_task choices) — ACE-Step ONLY; drives every
              conditional row via ACE_STEP_ROUTE_ELIGIBILITY. -->
-        <label v-if="showOr('audio_task', true)" class="kv-row">
+        <label v-if="!isAceMusic && showOr('audio_task', true)" class="kv-row">
           <span>Route</span>
           <select v-model="draft.task">
             <option v-for="c in taskChoices" :key="c.name" :value="c.name">{{ c.label }}</option>
           </select>
         </label>
 
-        <!-- ===== Common (all routes) ===== -->
+        <!-- ===== ACE Music rows ===== -->
+        <template v-if="isAceMusic">
+          <label v-if="show('backend') || !entry" class="kv-row">
+            <span>Backend</span>
+            <select v-model="draft.backend">
+              <option v-for="c in choices('backend')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="show('backend')" class="faint">Auto = the app detects the best backend from this machine; Best = let audio.cpp auto-select.</p>
+          <label v-if="show('steps') || !entry" class="kv-row">
+            <span>Steps</span>
+            <input v-model.number="draft.steps" type="number" min="1" placeholder="(CLI default)" />
+          </label>
+          <label v-if="show('sampler') || !entry" class="kv-row">
+            <span>Sampler</span>
+            <select v-model="draft.sampler">
+              <option value="">(CLI default)</option>
+              <option v-for="c in choices('sampler')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="show('language') || !entry" class="kv-row">
+            <span>Language</span>
+            <input v-model="draft.language" type="text" placeholder="(e.g. en)" />
+          </label>
+        </template>
+
+        <!-- ===== Common (all routes) — ACE-Step only ===== -->
+        <template v-if="!isAceMusic">
         <label v-if="rowVisible('backend', 'backend') || !entry" class="kv-row">
           <span>Backend</span>
           <select v-model="draft.backend">
@@ -378,6 +470,7 @@ onBeforeUnmount(() => {
           <span>Negative prompt</span>
           <textarea v-model="draft.negative" rows="2" placeholder="(CLI default)"></textarea>
         </label>
+        </template>
 
         <!-- Seed (all routes) — writes DIRECTLY to musicSeed (D1); never
              folded into the snapshot. -->
@@ -391,13 +484,33 @@ onBeforeUnmount(() => {
           <button v-if="seedMode === 'fixed'" class="dice" title="New random seed" aria-label="New random seed" @click.prevent="seedInput = randomSeed()">🎲</button>
         </label>
 
-        <!-- Duration (text2music ONLY — D7) — writes DIRECTLY to musicDuration. -->
+        <!-- Duration — writes DIRECTLY to musicDuration. ACE-Step: text2music
+             ONLY (D7), integer floor; ace_music: always visible, fractional
+             0.08–600 (the empty value applies the CLI default). -->
         <label v-if="durationVisible" class="kv-row">
           <span>Duration (s)</span>
-          <input v-model.number="durationInput" type="number" min="1" step="1" placeholder="(auto)" />
+          <input v-model.number="durationInput" type="number" :min="isAceMusic ? '0.08' : '1'" :step="isAceMusic ? '0.01' : '1'" max="600" placeholder="(auto)" />
         </label>
 
-        <!-- ===== Metadata (text2music / complete) ===== -->
+        <!-- ===== ACE Music: Streaming (revealed by the mode toggle) ===== -->
+        <template v-if="isAceMusic && draft.mode === 'streaming'">
+          <label v-if="show('stream_chunk_policy')" class="kv-row">
+            <span>Chunk policy</span>
+            <select v-model="draft.streamChunkPolicy">
+              <option value="">(unset)</option>
+              <option v-for="c in choices('stream_chunk_policy')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="show('stream_chunk_policy')" class="faint">Grow is experimental — extra renders per event can change the sound for the same seed.</p>
+          <label v-if="show('stream_frames_per_event')" class="kv-row">
+            <span>Frames per event</span>
+            <input v-model.number="draft.streamFramesPerEvent" type="number" min="32" max="768" step="1" placeholder="(policy, 32–768)" />
+          </label>
+        </template>
+
+        <!-- ===== Metadata (ACE-Step: text2music / complete). For ace_music the
+             trio's descriptor entries are show:false, so the gating hides them. -->
+        <template v-if="!isAceMusic">
         <label v-if="rowVisible('audio_bpm', 'bpm') || !entry" class="kv-row">
           <span>BPM</span>
           <input v-model.number="draft.bpm" type="number" min="1" max="400" step="1" placeholder="(auto)" />
@@ -421,7 +534,7 @@ onBeforeUnmount(() => {
           <input v-model="draft.language" type="text" placeholder="(e.g. en)" />
         </label>
 
-        <!-- ===== Route-specific ===== -->
+        <!-- ===== Route-specific (ACE-Step only) ===== -->
         <label v-if="rowVisible('track_name', 'trackName')" class="kv-row">
           <span>Track name</span>
           <input v-model="draft.trackName" type="text" placeholder="(none)" />
@@ -457,12 +570,126 @@ onBeforeUnmount(() => {
           <span>Cover noise</span>
           <input v-model.number="draft.coverNoiseStrength" type="number" step="0.05" min="0" placeholder="(0.0)" />
         </label>
+        </template>
 
         <!-- ===== Advanced (collapsible) ===== -->
         <button class="advanced-toggle" type="button" @click="showAdvanced = !showAdvanced">
           {{ showAdvanced ? '▾' : '▸' }} Advanced
         </button>
         <div v-if="showAdvanced" class="advanced">
+          <!-- ===== ACE Music advanced rows ===== -->
+          <template v-if="isAceMusic">
+            <label v-if="show('llm_weight_type')" class="kv-row">
+              <span>LLM weight type</span>
+              <select v-model="draft.llmWeightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('llm_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('dit_weight_type')" class="kv-row">
+              <span>DiT weight type</span>
+              <select v-model="draft.ditWeightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('dit_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('text_encoder_weight_type')" class="kv-row">
+              <span>Text encoder weight type</span>
+              <select v-model="draft.textEncoderWeightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('text_encoder_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('vae_weight_type')" class="kv-row">
+              <span>VAE weight type</span>
+              <select v-model="draft.vaeWeightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('vae_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <p v-if="show('vae_weight_type')" class="faint">VAE F32 requires exec_plan with the ggml decoder implementation.</p>
+            <label v-if="show('perf_mode')" class="kv-row">
+              <span>Perf mode</span>
+              <select v-model="draft.perfMode">
+                <option value="">(none)</option>
+                <option v-for="c in choices('perf_mode')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <p v-if="show('perf_mode')" class="faint">CUDA presets packed projections (and offline-only pipeline overlap); explicit values override.</p>
+            <label v-if="show('packed_projections')" class="kv-row">
+              <span>Packed projections</span>
+              <select v-model="draft.packedProjections">
+                <option :value="null">(unset)</option>
+                <option :value="false">False</option>
+                <option :value="true">True</option>
+              </select>
+            </label>
+            <p v-if="show('packed_projections')" class="faint">Packing can change generated tokens (reproducibility).</p>
+            <label v-if="show('pipeline_overlap')" class="kv-row">
+              <span>Pipeline overlap</span>
+              <select v-model="draft.pipelineOverlap">
+                <option :value="null">(unset)</option>
+                <option :value="false">False</option>
+                <option :value="true">True</option>
+              </select>
+            </label>
+            <p v-if="show('pipeline_overlap')" class="faint">Requires offline + CUDA; incompatible with streaming mode.</p>
+            <label v-if="show('kv_cache_alignment')" class="kv-row">
+              <span>KV cache alignment</span>
+              <input v-model.number="draft.kvCacheAlignment" type="number" min="1" max="24576" step="1" placeholder="(policy, 1–24576)" />
+            </label>
+            <p v-if="show('kv_cache_alignment')" class="faint">Padding can change generated tokens (reproducibility).</p>
+            <label v-if="show('decoder_implicit_gemm')" class="kv-row">
+              <span>Decoder implicit GEMM</span>
+              <select v-model="draft.decoderImplicitGemm">
+                <option v-for="c in choices('decoder_implicit_gemm')" :key="c.name" :value="c.name === 'none' ? null : c.name === 'true' ? true : false">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('decoder_direct_output_conv')" class="kv-row">
+              <span>Decoder direct output conv</span>
+              <select v-model="draft.decoderDirectOutputConv">
+                <option :value="null">(unset)</option>
+                <option :value="false">False</option>
+                <option :value="true">True</option>
+              </select>
+            </label>
+            <p v-if="show('decoder_direct_output_conv')" class="faint">Requires CUDA and an exec_plan with the ggml decoder implementation.</p>
+            <label v-if="show('decoder_tile_frames')" class="kv-row">
+              <span>Decoder tile frames</span>
+              <input v-model.number="draft.decoderTileFrames" type="number" min="33" step="1" placeholder="(policy, ≥33)" />
+            </label>
+            <label v-if="show('mem_saver')" class="kv-row">
+              <span>Mem saver</span>
+              <select v-model="draft.memSaver">
+                <option :value="null">(unset)</option>
+                <option :value="false">False</option>
+                <option :value="true">True</option>
+              </select>
+            </label>
+            <label v-if="show('generate_score')" class="kv-row">
+              <span>Generate score</span>
+              <select v-model="draft.generateScore">
+                <option :value="null">(unset)</option>
+                <option :value="false">False</option>
+                <option :value="true">True</option>
+              </select>
+            </label>
+            <label v-if="show('loop_depth')" class="kv-row">
+              <span>Loop depth</span>
+              <select v-model="draft.loopDepth">
+                <option :value="null">(policy)</option>
+                <option v-for="c in choices('loop_depth')" :key="c.name" :value="Number(c.name)">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('exec_plan')" class="kv-row">
+              <span>exec_plan (JSON)</span>
+              <textarea v-model="draft.execPlan" rows="2" placeholder='(e.g. {"decoder":{"impl":"ggml"}})'></textarea>
+            </label>
+            <p v-if="show('exec_plan')" class="faint">Advanced execution-plan JSON — validated on Save and emitted verbatim.</p>
+          </template>
+
+          <!-- ===== ACE-Step advanced rows ===== -->
+          <template v-if="!isAceMusic">
           <!-- Planner LM (text2music / complete / lego) -->
           <label v-if="rowVisible('audio_lm_temperature', 'lmTemperature')" class="kv-row">
             <span>LM temperature</span>
@@ -593,6 +820,7 @@ onBeforeUnmount(() => {
             <span>LoRA scale</span>
             <input v-model.number="loraScale" type="number" step="0.05" min="0" placeholder="(1.0)" />
           </label>
+          </template>
         </div>
       </div>
 

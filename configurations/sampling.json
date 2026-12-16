@@ -1298,6 +1298,112 @@
         {"name": "q8_0", "label": "Q8_0"}
       ]}
     },
-    "ace_music": {}
+    "ace_music": {
+      "mode": "music_gen",
+      "diffusion_behavior": "standalone",
+      "backend": {"show":true, "default": "auto", "choices": [
+        {"name": "auto", "label": "Auto"},
+        {"name": "best", "label": "Best"},
+        {"name": "cpu", "label": "CPU"},
+        {"name": "cuda", "label": "CUDA"},
+        {"name": "vulkan", "label": "Vulkan"},
+        {"name": "metal", "label": "Metal"}
+      ]},
+      "steps": {"show": true, "default": 15},
+      "sampler": {"show": true, "default": "ab3", "choices": [
+        {"name": "ab3", "label": "AB3"},
+        {"name": "euler", "label": "Euler"}
+      ]},
+      "language": {"show": true, "default": null},
+      "loop_depth": {"show": true, "default": 2, "choices": [
+        {"name": "1", "label": "1"},
+        {"name": "2", "label": "2"},
+        {"name": "3", "label": "3"}
+      ]},
+      "generate_score": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "ace_music_mode": {"show": true, "default": null, "choices": [
+        {"name": "offline", "label": "Offline"},
+        {"name": "streaming", "label": "Streaming"}
+      ]},
+      "stream_chunk_policy": {"show": true, "default": null, "choices": [
+        {"name": "fixed", "label": "Fixed"},
+        {"name": "grow", "label": "Grow (experimental)"}
+      ]},
+      "stream_frames_per_event": {"show": true, "default": null},
+      "audio_bpm": {"show": false, "default": null},
+      "audio_key_scale": {"show": false, "default": "none", "choices": [
+        {"name": "none", "label": "None (Auto)"}
+      ]},
+      "audio_time_signature": {"show": false, "default": "none", "choices": [
+        {"name": "none", "label": "None (Auto)"}
+      ]},
+      "llm_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]},
+      "dit_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]},
+      "text_encoder_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"}
+      ]},
+      "vae_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f16", "label": "F16"},
+        {"name": "f32", "label": "F32"}
+      ]},
+      "kv_cache_alignment": {"show": true, "default": null},
+      "perf_mode": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "off", "label": "Off"},
+        {"name": "cuda_perf", "label": "CUDA"}
+      ]},
+      "packed_projections": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "pipeline_overlap": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "decoder_implicit_gemm": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None (CLI default: on)"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "decoder_direct_output_conv": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "decoder_tile_frames": {"show": true, "default": null},
+      "mem_saver": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "exec_plan": {"show": true, "default": null}
+    }
   }
 }
