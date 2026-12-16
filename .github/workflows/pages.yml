@@ -30,9 +30,14 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: site
+          # Re-runs of the same workflow run would otherwise append a SECOND
+          # "github-pages" artifact, and deploy-pages fails on duplicate names
+          # ("Multiple artifacts named github-pages were unexpectedly found").
+          # Overwrite the existing artifact instead of adding a duplicate.
+          overwrite: true
 
       - name: Deploy to GitHub Pages
         id: deployment
