@@ -346,7 +346,9 @@ const isMusicMode = computed(() => {
 })
 // A generated music artifact (.wav) — routed to the <audio controls> branch of
 // ImageFromPath, and excluded from image-only actions (lightbox / save / use as
-// reference / use as input / upscale).
+// reference / use as input / upscale). Audio artifacts instead get their own
+// "use as audio input / reference" overlay buttons (attachGeneratedAudioAs),
+// gated by the music channel computeds below.
 function isAudioFile(path: string | undefined): boolean {
   return !!path && path.toLowerCase().endsWith('.wav')
 }
@@ -2594,6 +2596,28 @@ function clearMusicAudioReference(): void {
   persistInputs(sessionsStore.activeId, { musicAudioReference: '' })
 }
 
+/**
+ * Attach a GENERATED audio artifact (.wav from a music run) to one of the
+ * music-local single-valued audio channels, mirroring the composer's
+ * add/clear pickers: 'input' → the source-audio channel (musicAudioInput →
+ * --audio), 'reference' → the timbre-reference channel (musicAudioReference →
+ * --request-option reference_audio). Both persist through persistInputs (the
+ * renderer-side twin of the sessions.ts whitelist) so the pick survives a
+ * session switch. The overlay buttons that call this are gated by
+ * musicAllowAudioInput / musicAllowAudioReference (route + descriptor gates),
+ * so the channel choice here never contradicts the visible UI.
+ */
+function attachGeneratedAudioAs(path: string, channel: 'input' | 'reference'): void {
+  if (!path) return
+  if (channel === 'input') {
+    musicAudioInput.value = path
+    persistInputs(sessionsStore.activeId, { musicAudioInput: path })
+  } else {
+    musicAudioReference.value = path
+    persistInputs(sessionsStore.activeId, { musicAudioReference: path })
+  }
+}
+
 /** Resolved music route (the persisted snapshot's task → CLI route spelling;
  *  mirrors MusicSamplingDialog's routeFor — text_to_music→text2music,
  *  cover_no_fsq→cover-nofsq, others identity). Drives the source-audio
@@ -2610,9 +2634,12 @@ const musicRoute = computed<string>(() => {
   return 'text2music'
 })
 /** "Add source audio" gate: the music descriptor's audio_input `show` AND
- *  route-eligible (hidden on text2music, which ignores source audio — D3). */
+ *  route-eligible — hidden ONLY on text2music, which ignores source audio
+ *  (D3). Audio-requiring routes (complete / extract / cover / lego / repaint)
+ *  always surface the channel: their spawn validates a source file, so the
+ *  overlay/composer buttons are the user's way to supply one. */
 const musicAllowAudioInput = computed(
-  () => isMusicMode.value && musicRoute.value !== 'text2music' && appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show === true
+  () => isMusicMode.value && musicRoute.value !== 'text2music' && (appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show ?? appStore.configs?.sampling?.ace_step1_5?.audio_input?.show) === true
 )
 const musicAllowAudioReference = computed(
   () => isMusicMode.value && appStore.configs?.sampling?.ace_step_1_5?.audio_reference?.show === true
@@ -3040,7 +3067,10 @@ function fmtBytes(n: number): string {
                    image-only hover actions (upscale / use as input / use as
                    reference): a track is neither an image channel input nor an
                    upscalable picture. Audio DOES get a save-as action so the
-                   user can keep the generated track. -->
+                   user can keep the generated track, plus the audio-channel
+                   overlay buttons below ("Add as input" → music source audio
+                   --audio, "Add as reference" → timbre reference_audio), gated
+                   by the music channel computeds (route + descriptor). -->
               <ImageFromPath :path="m.image.path" alt="generated image" :max="480" :clickable="!isAudioFile(m.image.path)" :duration-ms="m.image.durationMs" />
               <div class="image-actions">
                 <button
@@ -3089,6 +3119,46 @@ function fmtBytes(n: number): string {
                     <rect x="3" y="3" width="18" height="18" rx="2" />
                     <circle cx="8.5" cy="8.5" r="1.5" />
                     <path d="m21 15-5-5L5 21" />
+                  </svg>
+                </button>
+                <!-- Audio artifact overlay actions (music sessions): "Add as
+                     input" feeds the music-local source-audio channel
+                     (--audio), "Add as reference" feeds the timbre-reference
+                     channel (--request-option reference_audio). Both are
+                     family-gated by the ace_step_1_5 sampling descriptor; the
+                     source-audio button is additionally route-gated — hidden
+                     only while the route IGNORES source audio (text2music, via
+                     musicAllowAudioInput); audio-requiring routes (complete /
+                     extract / cover / lego / repaint) always surface it, since
+                     their spawn validates a source file and the button is how
+                     the user supplies one. -->
+                <button
+                  v-if="musicAllowAudioInput"
+                  class="icon add-input audio-as-input"
+                  title="Use as source audio input"
+                  aria-label="Use as source audio input"
+                  @click="attachGeneratedAudioAs(m.image.path, 'input')"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M9 18V5l12-2v13" />
+                    <circle cx="6" cy="18" r="3" />
+                    <circle cx="18" cy="16" r="3" />
+                    <path d="M12 8v8" />
+                    <path d="M8 12h8" />
+                  </svg>
+                </button>
+                <button
+                  v-if="musicAllowAudioReference"
+                  class="icon add-reference audio-as-reference"
+                  title="Use as reference audio (timbre conditioning)"
+                  aria-label="Use as reference audio"
+                  @click="attachGeneratedAudioAs(m.image.path, 'reference')"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M9 18V5l12-2v13" />
+                    <circle cx="6" cy="18" r="3" />
+                    <circle cx="18" cy="16" r="3" />
+                    <path d="M2 2l20 20" />
                   </svg>
                 </button>
                 <!-- Shown over generated VIDEO previews (seedvr2 / mini_max_h3 / wan2_2_vace
@@ -3320,7 +3390,7 @@ function fmtBytes(n: number): string {
             Preview
           </button>
           <button
-            v-if="allowInput"
+            v-if="!isMusicMode && allowInput"
             class="icon"
             title="Add input images"
             :disabled="busy || !inputsEnabled || inputImages.length >= maxInput"
@@ -3333,7 +3403,7 @@ function fmtBytes(n: number): string {
             </svg>
           </button>
           <button
-            v-if="allowRef"
+            v-if="!isMusicMode && allowRef"
             class="icon"
             title="Add reference images"
             :disabled="busy || !refsEnabled || refImages.length >= maxRef"
@@ -3385,7 +3455,7 @@ function fmtBytes(n: number): string {
                directory (VACE) and end image (FLF2V). Gated by the sampling
                descriptor's channel `show` flags. -->
           <button
-            v-if="allowAudio"
+            v-if="!isMusicMode && allowAudio"
             class="icon"
             :class="{ active: !!audioPath }"
             title="Driving audio (Wan S2V)"
@@ -3400,7 +3470,7 @@ function fmtBytes(n: number): string {
             </svg>
           </button>
           <button
-            v-if="allowControlVideo"
+            v-if="!isMusicMode && allowControlVideo"
             class="icon"
             :class="{ active: !!controlVideoPath }"
             title="Control video frames directory (VACE)"
@@ -3415,7 +3485,7 @@ function fmtBytes(n: number): string {
             </svg>
           </button>
           <button
-            v-if="allowEndImage"
+            v-if="!isMusicMode && allowEndImage"
             class="icon"
             :class="{ active: !!endImagePath }"
             title="End image (FLF2V)"
