@@ -61,7 +61,8 @@
     { "name": "ace_music", "label": "ACE Music V1 Flash", "type": "text_to_music", "description": "ACE Music V1 Flash self-contained music generation model" }
   ],
   "llm_models": [
-    { "name": "gemma_3_1b_it", "label": "Gemma 3 1B IT" }
+    { "name": "gemma_3_1b_it", "label": "Gemma 3 1B IT" },
+    { "name": "gemma_4_e4b_it", "label": "Gemma 4 E4B IT" }
   ],
   "upscaler_model_types": [
     {"name": "esregan", "label": "ESREGAN"}
@@ -816,23 +817,39 @@
       ],
       "models": {
         "unsloth": {
-          "llm_type": "gemma_3_1b_it",
+          "llm_type": "gemma_4_e4b_it",
           "quant_type": "gguf",
-          "url": "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF",
+          "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF",
           "path": "/",
           "catalog": [
-            {"name": "unsloth_gemma_3_1b_it_q3_k_m", "label": "Unsloth/Gemma-3 IT @q3km", "items": [{"file": "gemma-3-1b-it-Q3_K_M.gguf"}]},
-            {"name": "unsloth_gemma_3_1b_it_q4_k_m", "label": "Unsloth/Gemma-3 IT @q4km", "items": [{"file": "gemma-3-1b-it-Q4_K_M.gguf"}]},
-            {"name": "unsloth_gemma_3_1b_it_q5_k_m", "label": "Unsloth/Gemma-3 IT @q5km", "items": [{"file": "gemma-3-1b-it-Q5_K_M.gguf"}]},
-            {"name": "unsloth_gemma_3_1b_it_q6_k", "label": "Unsloth/Gemma-3 IT @q6k", "items": [{"file": "gemma-3-1b-it-Q6_K.gguf"}]},
-            {"name": "unsloth_gemma_3_1b_it_q8__0", "label": "Unsloth/Gemma-3 IT @q8_0", "items": [{"file": "gemma-3-1b-it-Q8_0.gguf"}]}
+            {"name": "unsloth_gemma_4_e4b_it_iq2_m", "label": "Unsloth/Gemma-4 E4B IT @UD-IQ2_M", "items": [{"file": "gemma-4-E4B-it-UD-IQ2_M.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_iq3_xxs", "label": "Unsloth/Gemma-4 E4B IT @UD-IQ3_XXS", "items": [{"file": "gemma-4-E4B-it-UD-IQ3_XXS.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q2_k_xl", "label": "Unsloth/Gemma-4 E4B IT @UD-Q2_K_XL", "items": [{"file": "gemma-4-E4B-it-UD-Q2_K_XL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_iq4_nl", "label": "Unsloth/Gemma-4 E4B IT @IQ4_NL", "items": [{"file": "gemma-4-E4B-it-IQ4_NL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_iq4_xs", "label": "Unsloth/Gemma-4 E4B IT @IQ4_XS", "items": [{"file": "gemma-4-E4B-it-IQ4_XS.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q3_k_s", "label": "Unsloth/Gemma-4 E4B IT @Q3_K_S", "items": [{"file": "gemma-4-E4B-it-Q3_K_S.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q3_k_m", "label": "Unsloth/Gemma-4 E4B IT @Q3_K_M", "items": [{"file": "gemma-4-E4B-it-Q3_K_M.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q3_k_xl", "label": "Unsloth/Gemma-4 E4B IT @UD-Q3_K_XL", "items": [{"file": "gemma-4-E4B-it-UD-Q3_K_XL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q4_0", "label": "Unsloth/Gemma-4 E4B IT @Q4_0", "items": [{"file": "gemma-4-E4B-it-Q4_0.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q4_1", "label": "Unsloth/Gemma-4 E4B IT @Q4_1", "items": [{"file": "gemma-4-E4B-it-Q4_1.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q4_k_s", "label": "Unsloth/Gemma-4 E4B IT @Q4_K_S", "items": [{"file": "gemma-4-E4B-it-Q4_K_S.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q4_k_m", "label": "Unsloth/Gemma-4 E4B IT @Q4_K_M", "items": [{"file": "gemma-4-E4B-it-Q4_K_M.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q4_k_xl", "label": "Unsloth/Gemma-4 E4B IT @UD-Q4_K_XL", "items": [{"file": "gemma-4-E4B-it-UD-Q4_K_XL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q5_k_s", "label": "Unsloth/Gemma-4 E4B IT @Q5_K_S", "items": [{"file": "gemma-4-E4B-it-Q5_K_S.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q5_k_m", "label": "Unsloth/Gemma-4 E4B IT @Q5_K_M", "items": [{"file": "gemma-4-E4B-it-Q5_K_M.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q5_k_xl", "label": "Unsloth/Gemma-4 E4B IT @UD-Q5_K_XL", "items": [{"file": "gemma-4-E4B-it-UD-Q5_K_XL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q6_k", "label": "Unsloth/Gemma-4 E4B IT @Q6_K", "items": [{"file": "gemma-4-E4B-it-Q6_K.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q6_k_xl", "label": "Unsloth/Gemma-4 E4B IT @UD-Q6_K_XL", "items": [{"file": "gemma-4-E4B-it-UD-Q6_K_XL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q8_0", "label": "Unsloth/Gemma-4 E4B IT @Q8_0", "items": [{"file": "gemma-4-E4B-it-Q8_0.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_q8_k_xl", "label": "Unsloth/Gemma-4 E4B IT @UD-Q8_K_XL", "items": [{"file": "gemma-4-E4B-it-UD-Q8_K_XL.gguf"}]},
+            {"name": "unsloth_gemma_4_e4b_it_bf16", "label": "Unsloth/Gemma-4 E4B IT @BF16", "items": [{"file": "gemma-4-E4B-it-BF16.gguf"}]}
           ]
         }
       },
       "default": {
-        "llm_type": "gemma_3_1b_it",
+        "llm_type": "gemma_4_e4b_it",
         "provider": "unsloth",
-        "model": "unsloth_gemma_3_1b_it_q4_k_m",
+        "model": "unsloth_gemma_4_e4b_it_q4_k_m",
         "flash_attention": "on",
         "k_cache": "q8_0",
         "v_cache": "q8_0",

@@ -1,0 +1,106 @@
+{
+  "updatedOn": "2026-12-16 06:51:34",
+  "releases": {
+    "0.9.8-mr3-acemusic": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-cudart-windows-x64-cuda13.3.zip",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-windows-x64-cuda12.4.zip",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-cudart-windows-x64-cuda12.4.zip",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-macos-arm64-metal.tar.gz",
+      "macos_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-macos-x64-cpu.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.8": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-macos-arm64-metal.tar.gz",
+      "macos_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-macos-x64-cpu.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.7": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.7/audio-v0.9.7-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.6": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.6/audio-v0.9.6-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.5": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.5/audio-v0.9.5-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.4": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.4/audio-v0.9.4-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.3": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.3/audio-v0.9.3-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.2": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-cudart-ubuntu-x64-cuda13.3.tar.gz",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-cudart-ubuntu-x64-cuda12.8.tar.gz",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.2/audio-v0.9.2-bin-ubuntu-x64-cpu-portable.tar.gz"
+    },
+    "0.9.1": {
+      "windows_cuda13": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-windows-x64-cuda13.3.zip",
+      "windows_cuda13_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-cudart-windows-x64-cuda13.3.zip",
+      "windows_cuda12": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-ubuntu-x64-cuda12.8-colab.tar.gz",
+      "windows_cuda12_dep": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-cudart-windows-x64-cuda12.4.zip",
+      "windows_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-windows-x64-cpu-portable.zip",
+      "windows_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-windows-x64-vulkan-portable.zip",
+      "macos_arm": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-macos-arm64-metal.tar.gz",
+      "linux_vulkan": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-ubuntu-x64-vulkan-portable.tar.gz",
+      "linux_cpu": "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.1/audio-v0.9.1-bin-ubuntu-x64-cpu-portable.tar.gz"
+    }
+  }
+}

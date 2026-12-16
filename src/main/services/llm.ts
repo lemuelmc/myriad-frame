@@ -223,6 +223,10 @@ export function isGpuLlmBuild(platformKey: string | undefined): boolean {
 export function buildLlmArgs(cfg: EffectiveLlm, modelPath: string, prompt: string, gpuBuild: boolean): string[] {
   const args: string[] = []
   const num = (v: number): boolean => typeof v === 'number' && Number.isFinite(v)
+  // Random seed: 32-bit unsigned integer range, matches sd-cli's seed bounds.
+  function randomSeed(): number {
+    return Math.floor(Math.random() * 4294967296)
+  }
   // -m <modelPath> — the resolved GGUF.
   args.push('-m', modelPath)
   // --chat-template-file <jinja> — the shipped template; omitted (with a
@@ -272,6 +276,11 @@ export function buildLlmArgs(cfg: EffectiveLlm, modelPath: string, prompt: strin
   if (num(cfg.evalBatchSize)) args.push('-b', String(Math.round(cfg.evalBatchSize)))
   if (num(cfg.chunkBatchSize)) args.push('-ub', String(Math.round(cfg.chunkBatchSize)))
   // Sampler flags.
+  // -s <seed> — ALWAYS emit a fresh random seed per run. llama.cpp's own
+  // default is -1 (random), but an explicit seed keeps the intent auditable
+  // from the logged command line (the sdcli.ts / audiocpp.ts pattern) and
+  // guarantees randomness even if the runtime default ever changes.
+  args.push('-s', String(randomSeed()))
   if (num(cfg.temp)) args.push('--temp', String(cfg.temp))
   if (num(cfg.minP)) args.push('--min-p', String(cfg.minP))
   if (num(cfg.topP)) args.push('--top-p', String(cfg.topP))
@@ -290,6 +299,20 @@ function stripFences(text: string): string {
   const m = t.match(fence)
   if (m) t = m[1]
   return t.trim()
+}
+
+/**
+ * Strip reasoning/thinking blocks from LLM output.
+ *
+ * Some models emit their internal reasoning wrapped in `[Start thinking]` /
+ * `[End thinking]` markers. The enhancer should return only the final prompt,
+ * not the reasoning trace. This removes everything between the markers
+ * (inclusive of the markers themselves).
+ */
+function stripThinkingBlocks(text: string): string {
+  // Remove everything between [Start thinking] and [End thinking], inclusive
+  const stripped = text.replace(/\[Start thinking\][\s\S]*?\[End thinking\]/gi, '')
+  return stripped.trim()
 }
 
 /**
@@ -460,7 +483,8 @@ export async function enhancePrompt(
         return
       }
       if (code === 0) {
-        const text = stripFences(extractGeneratedText(stdoutBuf))
+        const rawText = extractGeneratedText(stdoutBuf)
+        const text = stripThinkingBlocks(stripFences(rawText))
         if (!text) {
           reject(new Error('llama-cli produced no output'))
           return
