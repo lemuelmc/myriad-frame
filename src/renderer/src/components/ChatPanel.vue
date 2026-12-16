@@ -3212,7 +3212,8 @@ function fmtBytes(n: number): string {
             class="music-lyrics"
             rows="3"
             placeholder="Lyrics (optional — leave empty for an instrumental)"
-            :disabled="busy"
+            :disabled="busy || enhancing"
+            :class="{ 'enhance-busy': enhancing }"
             @input="persistInputs(sessionsStore.activeId, { musicLyrics: musicLyrics })"
           ></textarea>
           <div class="music-opts">
@@ -3277,7 +3278,7 @@ function fmtBytes(n: number): string {
             rows="1"
             :placeholder="isMusicMode ? 'Describe the music you want to create…' : 'Describe the image you want to create…'"
             :disabled="busy || enhancing"
-            :class="{ 'drag-over': dragActive }"
+            :class="{ 'drag-over': dragActive, 'enhance-busy': enhancing }"
             @input="autoGrow()"
             @keydown.enter.exact.prevent="sendOrGenerate()"
             @dragover="onDragOver($event)"
@@ -4303,22 +4304,26 @@ function fmtBytes(n: number): string {
   flex-wrap: wrap;
   font-size: 13px;
 }
-/* Enhance busy indicator: the sparkles icon pulses (scale + opacity) while
-   the LLM runs; a second click on the button cancels the enhancement
-   (llm:stop). */
-@keyframes enhance-pulse {
+/* Enhance busy indicator: the sparkles icon flashes (opacity only, no
+   scaling) while the LLM runs; a second click on the button cancels the
+   enhancement (llm:stop). */
+@keyframes enhance-flash {
   0%,
   100% {
-    transform: scale(1);
     opacity: 1;
   }
   50% {
-    transform: scale(1.18);
-    opacity: 0.55;
+    opacity: 0.45;
   }
 }
 .enhance-busy {
-  animation: enhance-pulse 1.1s ease-in-out infinite;
+  animation: enhance-flash 1.1s ease-in-out infinite;
+}
+textarea.enhance-busy,
+.music-lyrics.enhance-busy {
+  opacity: 1;
+  cursor: wait;
+  animation: enhance-flash 1.1s ease-in-out infinite;
 }
 .composer-tools select {
   max-width: 220px;
