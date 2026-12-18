@@ -10,7 +10,7 @@ import { BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import log from 'electron-log/main'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, renameSync } from 'node:fs'
 import { open as fsOpen } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type {
   AllConfigs,
   AudioGenerationRequest,
@@ -72,7 +72,8 @@ import {
   catalogHighNoiseCompanion,
   catalogMetaForUrl,
   companionTargetsFor,
-  createHubService
+  createHubService,
+  dependenciesTargets
 } from './services/hub'
 import { getInitState } from './services/init'
 import { authHeadersForUrl, createModelsService, ensureModelDirs } from './services/models'
@@ -130,13 +131,16 @@ import {
   COMPANION_USE_AS_DEFAULTS,
   FALLBACK_SAMPLING,
   SCHEDULER_MODEL_DEFAULT,
+  YUE2_FALLBACK,
+  YUE2_SAMPLING_KEY_MAP,
   applySamplingOverrides,
   isValidSeed,
   SEED_MAX,
   normalizeAceMusicOverrides,
-  normalizeAceStepOverrides
+  normalizeAceStepOverrides,
+  normalizeYue2Overrides
 } from '@shared/types'
-import type { AceMusicSamplingValues, AceStepSamplingValues, DownloadsListResult } from '@shared/types'
+import type { AceMusicSamplingValues, AceStepSamplingValues, DownloadsListResult, Yue2SamplingValues } from '@shared/types'
 
 const hub = createHubService()
 const models = createModelsService()
@@ -383,11 +387,55 @@ function effectiveAceMusicSampling(
   return normalized
 }
 
+/**
+ * Resolve the EFFECTIVE Yue2 sampling for a request (plans/yue2-support.md
+ * Phase 5): shallow-merge YUE2_FALLBACK ← the sampling.json yue2 entry ← the
+ * request's `req.sampling` (request winning) — via its OWN key map / fallback
+ * / normalizer (no ACE-Step/ACE Music descriptor fallback; `steps`/`cfg` share
+ * names but map to DIFFERENT CLI emissions, so the tables are never shared).
+ */
+function effectiveYue2Sampling(
+  diffusionType: string,
+  cfg: AllConfigs,
+  reqSampling?: Yue2SamplingValues | null,
+  detectedBackend?: string | null
+): Yue2SamplingValues {
+  // Descriptor key → canonical field (YUE2_SAMPLING_KEY_MAP — the ONE
+  // translation table). The documentation-only rows (abc / abc_file /
+  // semantic_prefix_file / nar_noise_file / artifacts_dir / semantic_prefix)
+  // have NO map entry, so they never reach the values payload (D8/A3/A4).
+  const entry = ((cfg.sampling[diffusionType] ?? {}) as unknown) as Record<string, { default?: unknown } | undefined>
+  const fromDescriptor: Yue2SamplingValues = {}
+  for (const [jsonKey, field] of Object.entries(YUE2_SAMPLING_KEY_MAP)) {
+    if (!Object.prototype.hasOwnProperty.call(entry, jsonKey)) continue
+    const desc = entry[jsonKey] as { default?: unknown } | undefined
+    if (desc && 'default' in desc) {
+      ;(fromDescriptor as Record<string, unknown>)[field] = desc.default
+    }
+  }
+  const normalized = normalizeYue2Overrides(
+    { ...fromDescriptor, ...(reqSampling ?? {}) },
+    YUE2_FALLBACK
+  )
+  // Same backend merge rule as the ACE siblings: unset/'auto' ⇒ the
+  // app-side detected token; 'best' and explicit tokens pass through.
+  if (!normalized.backend || normalized.backend === 'auto') {
+    return { ...normalized, backend: detectedBackend ?? 'best' }
+  }
+  return normalized
+}
+
 /** The music family a request selects — resolved from req.diffusionType with
- *  the legacy `ace_step1_5` ≡ `ace_step_1_5` equivalence; absent ⇒ the
- *  ACE-Step default (preserves pre-dispatch behavior). */
-function resolveMusicFamily(diffusionType: string | null | undefined): 'ace_music' | 'ace_step_1_5' {
-  return typeof diffusionType === 'string' && diffusionType.trim() === 'ace_music' ? 'ace_music' : 'ace_step_1_5'
+ *  the legacy `ace_step1_5` ≡ `ace_step_1_5` equivalence; `yue2` keys on the
+ *  exact string (the catalog diffusionType stamp guarantees the spelling);
+ *  absent ⇒ the ACE-Step default (preserves pre-dispatch behavior). */
+function resolveMusicFamily(diffusionType: string | null | undefined): 'ace_music' | 'ace_step_1_5' | 'yue2' {
+  if (typeof diffusionType === 'string') {
+    const t = diffusionType.trim()
+    if (t === 'ace_music') return 'ace_music'
+    if (t === 'yue2') return 'yue2'
+  }
+  return 'ace_step_1_5'
 }
 
 /** Validate a positive-integer session/request option within [min, max] —
@@ -629,6 +677,14 @@ function requiresDeclaresFor(
  * target's URL as the gate), so both the family-scoped and the legacy layouts
  * — and the same-URL cross-family copies — count as present. Never throws:
  * a launch-critical path must not break over a companion check.
+ *
+ * Entry-level `dependencies` (yue2 sidecars + VAE companions) are healed by a
+ * second pass: their on-disk locations are FAN-OUT dests (destOverride), NOT
+ * `pathFor` locations, so the probe goes directly to
+ * `join(dataRoot(), 'models', t.destOverride)` — probing via `pathFor` would
+ * never see the sidecars/ subdir and would re-kick missing files forever (or
+ * never detect presence for VAE rows whose type dir differs). Non-fatal: a
+ * missing sidecar/VAE warns + proceeds; the CLI fails loudly if truly needed.
  */
 export function ensureSessionCompanionDownloads(): void {
   try {
@@ -663,6 +719,24 @@ export function ensureSessionCompanionDownloads(): void {
               })
           }
         }
+      }
+      // Entry-level dependencies fan-out self-heal (yue2): probe the FAN-OUT
+      // dest directly (never pathFor — the sidecars/ subdir is not a ModelType
+      // and the VAE rows' type dir differs from their dest). Non-fatal warn +
+      // proceed at spawn if a sidecar/VAE is still missing after the kick.
+      for (const t of dependenciesTargets(family, hubName)) {
+        if (seen.has(t.url)) continue
+        seen.add(t.url)
+        const dest = t.destOverride ? join(dataRoot(), 'models', t.destOverride) : undefined
+        if (dest && existsSync(dest)) continue
+        kicked++
+        void models
+          .download(t.type, t.url, () => {}, t.provider ?? 'default', false, t.family, t.destOverride)
+          .catch((err: unknown) => {
+            console.warn(
+              `[launch] dependency download failed (${t.name}): ${(err as Error)?.message ?? String(err)}`
+            )
+          })
       }
     }
     if (kicked > 0) {
@@ -3062,12 +3136,51 @@ export function registerIpc(): void {
       throw new Error('A generation is already running in this session')
     }
     const session = sessions.get(req.sessionId)
-    // Resolved music family for the whole request (ace_music | ace_step_1_5)
-    // — drives the family literal below, the sampling resolution/normalizer,
-    // the validation set, and the pathFor chain. Absent diffusionType falls
-    // back to ace_step_1_5 (today's behavior).
+    // Resolved music family for the whole request (ace_music | ace_step_1_5 |
+    // yue2) — drives the family literal below, the sampling
+    // resolution/normalizer, the validation set, and the pathFor chain. Absent
+    // diffusionType falls back to ace_step_1_5 (today's behavior).
     const FAMILY = resolveMusicFamily(req.diffusionType)
     const isAceMusic = FAMILY === 'ace_music'
+    const isYue2 = FAMILY === 'yue2'
+    /** Toast-and-omit helper (the music-LoRA stale-path precedent): a resolve-time
+     *  problem the run can survive WITHOUT its flag (abc / semantic_prefix /
+     *  nar_noise_file / LoRA) surfaces a notice and drops the field instead of
+     *  hard-failing. Hard errors (stop_after rules, knob ranges, seed) throw. */
+    const yue2Notice = (msg: string): void => {
+      log.warn(`[audio] ${msg}`)
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('audio:notice', msg)
+      }
+    }
+    /** Resolve one yue2 path field: valid existing path verbatim, stale path ⇒
+     *  toast + undefined (the flag is omitted). */
+    const resolveYue2Path = (v: string | null | undefined, label: string): string | undefined => {
+      if (typeof v !== 'string' || !v.trim()) return undefined
+      const t = v.trim()
+      if (existsSync(t)) return t
+      yue2Notice(`${label} no longer exists — the flag was omitted: ${t}`)
+      return undefined
+    }
+    /** Parse + range-check a semantic_prefix JSON array (A3/Risk 10): ints in
+     *  [0, 32768). Returns the trimmed text when valid, else undefined
+     *  (toast + omit — a malformed array fails opaquely inside the CLI). */
+    const validateSemanticPrefixText = (v: string | null | undefined): string | undefined => {
+      if (typeof v !== 'string' || !v.trim()) return undefined
+      try {
+        const arr = JSON.parse(v)
+        if (
+          !Array.isArray(arr) ||
+          !arr.every((x) => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < 32768)
+        ) {
+          throw new Error('not an int array')
+        }
+        return v.trim()
+      } catch {
+        yue2Notice('The semantic prefix is not a valid JSON array of integers in [0, 32768) — the flag was omitted.')
+        return undefined
+      }
+    }
     // Persist the music composer fields (model identity + lyrics/duration/seed)
     // so the session remembers them — the whitelist in sessions.setInputs
     // validates. The model/family/diffusionName keys are required for the
@@ -3085,6 +3198,27 @@ export function registerIpc(): void {
       ...(req.diffusionName ? { diffusionName: req.diffusionName } : {})
     }
     if (typeof req.lyrics === 'string' && req.lyrics.trim()) musicInputs.musicLyrics = req.lyrics
+    // yue2 D8/A3 persistence: the ABC / semantic-prefix / nar-noise inputs
+    // persist through their own keys (clear-on-empty like lyrics) so the
+    // composer rows survive a session restore.
+    if (isYue2) {
+      if (typeof req.abcText === 'string' && req.abcText.trim()) musicInputs.abcText = req.abcText
+      else delete musicInputs.abcText
+      if (typeof req.abcFilePath === 'string' && req.abcFilePath.trim()) musicInputs.abcFilePath = req.abcFilePath
+      else delete musicInputs.abcFilePath
+      if (typeof req.semanticPrefixText === 'string' && req.semanticPrefixText.trim()) {
+        musicInputs.semanticPrefixText = req.semanticPrefixText
+      } else delete musicInputs.semanticPrefixText
+      if (typeof req.semanticPrefixFilePath === 'string' && req.semanticPrefixFilePath.trim()) {
+        musicInputs.semanticPrefixFilePath = req.semanticPrefixFilePath
+      } else delete musicInputs.semanticPrefixFilePath
+      if (typeof req.narNoiseFilePath === 'string' && req.narNoiseFilePath.trim()) {
+        musicInputs.narNoiseFilePath = req.narNoiseFilePath
+      } else delete musicInputs.narNoiseFilePath
+      if (typeof req.artifactsDir === 'string' && req.artifactsDir.trim()) {
+        musicInputs.artifactsDir = req.artifactsDir
+      } else delete musicInputs.artifactsDir
+    }
     if (typeof req.durationSeconds === 'number' && Number.isFinite(req.durationSeconds)) {
       musicInputs.musicDuration = req.durationSeconds
     }
@@ -3098,18 +3232,30 @@ export function registerIpc(): void {
       if (isAceMusic) {
         musicInputs.musicAceMusicSampling = req.sampling === null ? null : normalizeAceMusicOverrides(req.sampling)
         if (req.sampling !== null) delete musicInputs.musicSampling
+      } else if (isYue2) {
+        // THIRD slot (plan Phase 5): yue2 writes musicYue2Sampling and clears
+        // BOTH ACE slots — a family switch can never restore a stale snapshot.
+        musicInputs.musicYue2Sampling = req.sampling === null ? null : normalizeYue2Overrides(req.sampling)
+        if (req.sampling !== null) {
+          delete musicInputs.musicSampling
+          delete musicInputs.musicAceMusicSampling
+        }
       } else {
         musicInputs.musicSampling = normalizeAceStepOverrides(req.sampling)
         if (req.sampling !== null) delete musicInputs.musicAceMusicSampling
       }
     }
-    if (typeof req.audioInputPath === 'string') {
-      if (req.audioInputPath.trim()) musicInputs.musicAudioInput = req.audioInputPath
-      else delete musicInputs.musicAudioInput
-    }
-    if (typeof req.audioReferencePath === 'string') {
-      if (req.audioReferencePath.trim()) musicInputs.musicAudioReference = req.audioReferencePath
-      else delete musicInputs.musicAudioReference
+    if (!isYue2) {
+      // ACE Music has NO audio channels (D4); yue2 has none either (C1 — the
+      // renderer never sends them, and a stale field is dropped here).
+      if (typeof req.audioInputPath === 'string') {
+        if (req.audioInputPath.trim()) musicInputs.musicAudioInput = req.audioInputPath
+        else delete musicInputs.musicAudioInput
+      }
+      if (typeof req.audioReferencePath === 'string') {
+        if (req.audioReferencePath.trim()) musicInputs.musicAudioReference = req.audioReferencePath
+        else delete musicInputs.musicAudioReference
+      }
     }
     try {
       sessions.setInputs(req.sessionId, musicInputs)
@@ -3123,19 +3269,29 @@ export function registerIpc(): void {
     const detectedBackend = audioBackendFor(getInitState().platform?.audioRuntimeKey)
     const aceStepSampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling as AceStepSamplingValues | undefined | null, detectedBackend)
     const aceMusicSampling = effectiveAceMusicSampling(FAMILY, cfg, req.sampling as AceMusicSamplingValues | undefined | null, detectedBackend)
+    // Clone BEFORE the prompt-style override below: the effective snapshot is
+    // deep-FROZEN by normalizeYue2Overrides(), so assigning `style` onto it
+    // would throw silently in a non-strict context (or loudly in strict mode)
+    // — the spawn must read a MUTABLE copy.
+    const yue2Sampling = { ...effectiveYue2Sampling(FAMILY, cfg, req.sampling as Yue2SamplingValues | undefined | null, detectedBackend) }
     // The family-appropriate effective snapshot — the single `sampling` the
     // spawn, the spawn paths, and the preview all use.
-    const sampling = isAceMusic ? aceMusicSampling : aceStepSampling
-    const route = isAceMusic ? '' : aceStepRouteFor(aceStepSampling.task)
+    const sampling = isYue2 ? yue2Sampling : isAceMusic ? aceMusicSampling : aceStepSampling
+    const route = !isAceMusic && !isYue2 ? aceStepRouteFor(aceStepSampling.task) : ''
+    /** Populated by the yue2 validation branch below — the resolved request
+     *  patch (abc / semantic prefix / nar noise / AR+NAR LoRA) merged into
+     *  resolvedReq for the spawn. */
+    let yue2ResolvedPatch: Partial<AudioGenerationRequest> = {}
     // Resolve the audio channel paths (existence-checked; the composer only
     // sends existing paths, but a stale path must not spawn an opaque CLI fail).
-    // ACE Music has NO audio channels (D4) — both stay undefined for it.
+    // ACE Music has NO audio channels (D4); yue2 has none either (C1) — both
+    // stay undefined for them.
     const audioInputPath =
-      !isAceMusic && typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
+      !isAceMusic && !isYue2 && typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
         ? req.audioInputPath.trim()
         : undefined
     const audioReferencePath =
-      !isAceMusic && typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
+      !isAceMusic && !isYue2 && typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
         ? req.audioReferencePath.trim()
         : undefined
     if (!isAceMusic) {
@@ -3155,7 +3311,7 @@ export function registerIpc(): void {
           `VAE tile overlap (${aceStepSampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${aceStepSampling.vaeTileFrames}).`
         )
       }
-    } else {
+    } else if (isAceMusic) {
       // ACE Music validation set (plan Phase 4). The backend checks judge the
       // RESOLVED sampling.backend (post effectiveAceMusicSampling), never the
       // raw request value.
@@ -3181,14 +3337,143 @@ export function registerIpc(): void {
         throw new Error('pipeline_overlap is an offline CUDA-only option and cannot be enabled in streaming mode.')
       }
       warnAceMusicDirectOutputConv(aceMusicSampling)
+    } else if (isYue2) {
+      // Yue2 validation set (plans/yue2-support.md Phase 5 — A5/A7 + B1).
+      // Hard errors (throw) vs. toast-and-omit (stale/invalid inputs the run
+      // can survive without their flags) — see the helper docs above.
+      const cotMelodyOrFull = yue2Sampling.cot === 'melody' || yue2Sampling.cot === 'full'
+      // Style (the positive prompt) = the composer PROMPT: a non-empty prompt
+      // ALWAYS wins (it overwrites any style baked into the sampling snapshot —
+      // the Enhance button rewrites the prompt, and --request-option style= is
+      // how yue2 receives it); the snapshot's style is only the fallback for an
+      // empty prompt box.
+      const promptStyle = typeof req.prompt === 'string' ? req.prompt.trim() : ''
+      if (promptStyle) yue2Sampling.style = promptStyle
+      // Style is REQUIRED by the CLI (yue2.md + plans/yue2-support.md line 87):
+      // even with lyrics present, yue2 refuses an empty style. Toast + abort
+      // rather than let the CLI fail opaquely at spawn.
+      if (!(typeof yue2Sampling.style === 'string' && yue2Sampling.style.trim())) {
+        throw new Error('Yue2 requires a style prompt. Use the prompt box above.')
+      }
+      // Seed: yue2.md's range [0, 2^63) EXCEEDS JS safe integers — reject above
+      // 2^53 explicitly (never send a precision-lost integer); the builder
+      // clamps as defense-in-depth.
+      if (req.seed != null) {
+        if (!Number.isInteger(req.seed) || req.seed < 0 || req.seed > Number.MAX_SAFE_INTEGER) {
+          throw new Error(
+            `Seed must be an integer between 0 and ${Number.MAX_SAFE_INTEGER} (got ${String(req.seed)}).`
+          )
+        }
+      }
+      if (yue2Sampling.cfg != null && (yue2Sampling.cfg < 0 || yue2Sampling.cfg > 20)) {
+        throw new Error(`guidance_scale must be between 0 and 20 (got ${String(yue2Sampling.cfg)}).`)
+      }
+      // A7 knob ranges (top_p ∈ (0,1], temps ≥ 0, max ≥ min tokens —
+      // max_tokens=0 is LEGAL when min_tokens=0, so no > 0 check).
+      for (const [label, v] of [
+        ['abc_top_p', yue2Sampling.abcTopP],
+        ['semantic_top_p', yue2Sampling.semanticTopP]
+      ] as const) {
+        if (v != null && !(v > 0 && v <= 1)) {
+          throw new Error(`${label} must be in (0, 1] (got ${String(v)}).`)
+        }
+      }
+      for (const [label, v] of [
+        ['abc_temperature', yue2Sampling.abcTemperature],
+        ['semantic_temperature', yue2Sampling.semanticTemperature]
+      ] as const) {
+        if (v != null && v < 0) throw new Error(`${label} must be ≥ 0 (got ${String(v)}).`)
+      }
+      if (
+        yue2Sampling.abcMinTokens != null &&
+        yue2Sampling.abcMaxTokens != null &&
+        yue2Sampling.abcMaxTokens < yue2Sampling.abcMinTokens
+      ) {
+        throw new Error('abc_max_tokens must be ≥ abc_min_tokens.')
+      }
+      if (
+        yue2Sampling.semanticMinTokens != null &&
+        yue2Sampling.semanticMaxTokens != null &&
+        yue2Sampling.semanticMaxTokens < yue2Sampling.semanticMinTokens
+      ) {
+        throw new Error('semantic_max_tokens must be ≥ semantic_min_tokens.')
+      }
+      if (
+        yue2Sampling.narOverlapFrames != null &&
+        yue2Sampling.narWindowFrames != null &&
+        yue2Sampling.narOverlapFrames >= yue2Sampling.narWindowFrames
+      ) {
+        throw new Error('nar_overlap_frames must be less than nar_window_frames.')
+      }
+      // Toast-and-omit inputs: stale abc / semantic_prefix / nar_noise / LoRA
+      // paths, an invalid inline prefix (B1 coupling validated after the
+      // resolution below).
+      // Mutable resolved-request patch for the spawn (merged into resolvedReq
+      // below) — the builder reads these fields off the request; stale/invalid
+      // ones were already dropped.
+      const yue2Resolved: Partial<AudioGenerationRequest> = {}
+      yue2Resolved.abcText = typeof req.abcText === 'string' && req.abcText.trim() ? req.abcText : undefined
+      yue2Resolved.abcFilePath = resolveYue2Path(req.abcFilePath, 'The ABC score file')
+      yue2Resolved.semanticPrefixText = validateSemanticPrefixText(req.semanticPrefixText)
+      yue2Resolved.semanticPrefixFilePath = resolveYue2Path(req.semanticPrefixFilePath, 'The semantic prefix file')
+      yue2Resolved.narNoiseFilePath = resolveYue2Path(req.narNoiseFilePath, 'The NAR noise file')
+      // AR/NAR LoRA (A6): the pickers live in the sampling payload; stale
+      // adapter paths toast + omit (scale emission is path-gated in the
+      // builder).
+      yue2Resolved.arLora = resolveYue2Path(yue2Sampling.arLora, 'The AR LoRA adapter') ?? null
+      yue2Resolved.narLora = resolveYue2Path(yue2Sampling.narLora, 'The NAR LoRA adapter') ?? null
+      // B1: with cot=melody|full a semantic prefix (inline OR file) REQUIRES an
+      // abc/abc_file score — toast + omit the prefix (legal alone with cot=off).
+      if (
+        cotMelodyOrFull &&
+        (yue2Resolved.semanticPrefixText || yue2Resolved.semanticPrefixFilePath) &&
+        !yue2Resolved.abcText &&
+        !yue2Resolved.abcFilePath
+      ) {
+        yue2Notice(
+          'With cot=melody|full, a semantic prefix requires an ABC score (inline ABC text or a picked score.abc) — the prefix flag was omitted.'
+        )
+        yue2Resolved.semanticPrefixText = undefined
+        yue2Resolved.semanticPrefixFilePath = undefined
+      }
+      // stop_after rules (A5): abc/semantic are artifact-only runs requiring
+      // cot=melody|full AND no external abc/abc_file; semantic implies
+      // export_semantic=true (the ONLY documented-derived force).
+      if (yue2Sampling.stopAfter === 'abc' || yue2Sampling.stopAfter === 'semantic') {
+        if (!cotMelodyOrFull) {
+          throw new Error(`stop_after=${yue2Sampling.stopAfter} requires cot=melody or cot=full.`)
+        }
+        if (yue2Resolved.abcText || yue2Resolved.abcFilePath) {
+          throw new Error(
+            `stop_after=${yue2Sampling.stopAfter} does not accept an external ABC input (abc / abc_file) — remove one.`
+          )
+        }
+        if (yue2Sampling.stopAfter === 'semantic') yue2Sampling.exportSemantic = 'true'
+      }
+      // Selected VAE (D5): probe the FAN-OUT dest beside the GGUF (the family
+      // dir), NEVER models.pathFor's audio_vae location — a missing selected
+      // VAE is a hard, toast-worthy error (the user explicitly chose it).
+      if (yue2Sampling.vaeGguf === 'f16' || yue2Sampling.vaeGguf === 'f32') {
+        const vaeFile = join(
+          dirname(models.pathFor('diffusion', req.model, req.modelProvider, FAMILY, undefined)),
+          `yue2-vae-${yue2Sampling.vaeGguf}.gguf`
+        )
+        if (!existsSync(vaeFile)) {
+          throw new Error(
+            `The selected VAE (yue2-vae-${yue2Sampling.vaeGguf}.gguf) is missing from the model directory. Download it in Settings → Models.`
+          )
+        }
+      }
+      yue2ResolvedPatch = yue2Resolved
     }
     // Resolve the music-local LoRA adapter (D6/Risk #5): a single SafeTensors
     // FILE or PEFT DIRECTORY path from session.inputs.musicLora. A stale path
     // (no longer on disk) OMITS the flag + warns — never hard-fails; the
     // whitelist stores paths verbatim (staleness is a resolve-time concern).
-    // ACE Music has no LoRA support (D4) — never resolved for it.
+    // ACE Music has no LoRA support (D4); yue2 uses its own sampling-payload
+    // AR/NAR LoRA pickers instead — never resolved for it.
     let musicLoraPath: string | undefined
-    const savedLora = isAceMusic ? undefined : session?.inputs?.musicLora?.path
+    const savedLora = isAceMusic || isYue2 ? undefined : session?.inputs?.musicLora?.path
     if (typeof savedLora === 'string' && savedLora.trim()) {
       if (existsSync(savedLora.trim())) musicLoraPath = savedLora.trim()
       else {
@@ -3268,10 +3553,11 @@ export function registerIpc(): void {
     // channels / LoRA (D4) — those fields stay undefined/null for it.
     const resolvedReq: AudioGenerationRequest = {
       ...req,
+      ...yue2ResolvedPatch,
       sampling,
       audioInputPath,
       audioReferencePath,
-      musicLora: isAceMusic ? undefined : musicLoraPath,
+      musicLora: isAceMusic || isYue2 ? undefined : musicLoraPath,
       musicLoraScale: !isAceMusic ? session?.inputs?.musicLoraScale ?? null : null
     }
     const gen = audiocpp.generate(binary, resolvedReq, {
@@ -3291,8 +3577,26 @@ export function registerIpc(): void {
       },
       onDone: (audioPath) => {
         activeAudioGens.delete(req.sessionId)
+        // yue2 artifact probe (plan A1/D9): when collect_artifacts is on, the
+        // builder passed --out-dir; probe for score.abc + semantic.json there
+        // (tolerate missing — the CLI writes them only when the run produced
+        // them) and record the paths on the message for the composer. A custom
+        // artifactsDir is honored verbatim; otherwise the session output dir.
+        let abcPath: string | undefined
+        let semanticPath: string | undefined
+        if (isYue2 && yue2Sampling.collectArtifacts === true) {
+          const artifactsDir = (typeof req.artifactsDir === 'string' && req.artifactsDir.trim())
+            ? req.artifactsDir.trim()
+            : dirname(audioPath)
+          const abcCandidate = join(artifactsDir, 'score.abc')
+          const semanticCandidate = join(artifactsDir, 'semantic.json')
+          if (existsSync(abcCandidate)) abcPath = abcCandidate
+          if (existsSync(semanticCandidate)) semanticPath = semanticCandidate
+        }
         sessions.updateMessage(req.sessionId, assistantMsg.id, {
           image: { path: audioPath, name: basename(audioPath), durationMs: Date.now() - startedAt },
+          ...(abcPath ? { abcPath } : {}),
+          ...(semanticPath ? { semanticPath } : {}),
           status: 'ok'
         })
         sendProgress(req.sessionId, assistantMsg.id, {
@@ -3345,19 +3649,67 @@ export function registerIpc(): void {
     // spawn flag-for-flag.
     const FAMILY = resolveMusicFamily(req.diffusionType)
     const isAceMusic = FAMILY === 'ace_music'
+    const isYue2 = FAMILY === 'yue2'
     const aceStepSampling = effectiveAceStepSampling('ace_step_1_5', cfg, req.sampling as AceStepSamplingValues | undefined | null, detectedBackend)
     const aceMusicSampling = effectiveAceMusicSampling(FAMILY, cfg, req.sampling as AceMusicSamplingValues | undefined | null, detectedBackend)
-    const sampling = isAceMusic ? aceMusicSampling : aceStepSampling
-    const route = isAceMusic ? '' : aceStepRouteFor(aceStepSampling.task)
+    // Clone for the same reason as audio:generate — the effective snapshot is
+    // deep-FROZEN by normalizeYue2Overrides(), so the prompt-style override
+    // below must write a MUTABLE copy.
+    const yue2Sampling = { ...effectiveYue2Sampling(FAMILY, cfg, req.sampling as Yue2SamplingValues | undefined | null, detectedBackend) }
+    // Style = the composer prompt (parity with audio:generate — a non-empty
+    // prompt ALWAYS wins; the debug preview must match the spawn flag-for-flag).
+    if (isYue2 && typeof req.prompt === 'string' && req.prompt.trim()) {
+      yue2Sampling.style = req.prompt.trim()
+    }
+    const sampling = isYue2 ? yue2Sampling : isAceMusic ? aceMusicSampling : aceStepSampling
+    const route = !isAceMusic && !isYue2 ? aceStepRouteFor(aceStepSampling.task) : ''
     const audioInputPath =
-      !isAceMusic && typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
+      !isAceMusic && !isYue2 && typeof req.audioInputPath === 'string' && req.audioInputPath.trim() && existsSync(req.audioInputPath.trim())
         ? req.audioInputPath.trim()
         : undefined
     const audioReferencePath =
-      !isAceMusic && typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
+      !isAceMusic && !isYue2 && typeof req.audioReferencePath === 'string' && req.audioReferencePath.trim() && existsSync(req.audioReferencePath.trim())
         ? req.audioReferencePath.trim()
         : undefined
-    if (!isAceMusic) {
+    // yue2 toast-and-omit resolution (parity with audio:generate's helper
+    // trio) — the debug preview must surface the SAME omissions a real send
+    // would (stale paths / invalid prefix drop the flag + warn here too).
+    const yue2ResolvedPatch: Partial<AudioGenerationRequest> = (() => {
+      if (!isYue2) return {}
+      const notice = (msg: string): void => {
+        log.warn(`[audio:preview] ${msg}`)
+      }
+      const resolvePath = (v: string | null | undefined, label: string): string | undefined => {
+        if (typeof v !== 'string' || !v.trim()) return undefined
+        const t = v.trim()
+        if (existsSync(t)) return t
+        notice(`${label} no longer exists — the flag was omitted: ${t}`)
+        return undefined
+      }
+      const patch: Partial<AudioGenerationRequest> = {}
+      patch.abcText = typeof req.abcText === 'string' && req.abcText.trim() ? req.abcText : undefined
+      patch.abcFilePath = resolvePath(req.abcFilePath, 'The ABC score file')
+      if (typeof req.semanticPrefixText === 'string' && req.semanticPrefixText.trim()) {
+        try {
+          const arr = JSON.parse(req.semanticPrefixText)
+          if (
+            !Array.isArray(arr) ||
+            !arr.every((x) => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x < 32768)
+          ) {
+            throw new Error('not an int array')
+          }
+          patch.semanticPrefixText = req.semanticPrefixText.trim()
+        } catch {
+          notice('The semantic prefix is not a valid JSON array of integers in [0, 32768) — the flag was omitted.')
+        }
+      }
+      patch.semanticPrefixFilePath = resolvePath(req.semanticPrefixFilePath, 'The semantic prefix file')
+      patch.narNoiseFilePath = resolvePath(req.narNoiseFilePath, 'The NAR noise file')
+      patch.arLora = resolvePath(yue2Sampling.arLora, 'The AR LoRA adapter') ?? null
+      patch.narLora = resolvePath(yue2Sampling.narLora, 'The NAR LoRA adapter') ?? null
+      return patch
+    })()
+    if (!isAceMusic && !isYue2) {
       const hasCodes = typeof aceStepSampling.audioCodes === 'string' && aceStepSampling.audioCodes.trim() !== ''
       if (routeRequiresAudio(route) && !audioInputPath && !hasCodes) {
         throw new Error(`Route '${route}' requires a source audio file. Use "Add source audio" to attach one.`)
@@ -3370,7 +3722,7 @@ export function registerIpc(): void {
           `VAE tile overlap (${aceStepSampling.vaeTileOverlapFrames}) must be less than half the tile capacity (${aceStepSampling.vaeTileFrames}).`
         )
       }
-    } else {
+    } else if (isAceMusic) {
       validateAceMusicExecPlan(aceMusicSampling.execPlan)
       if (aceMusicSampling.streamFramesPerEvent != null) {
         requireIntInRange('stream_frames_per_event', aceMusicSampling.streamFramesPerEvent, 32, 768)
@@ -3393,10 +3745,102 @@ export function registerIpc(): void {
         throw new Error('pipeline_overlap is an offline CUDA-only option and cannot be enabled in streaming mode.')
       }
       warnAceMusicDirectOutputConv(aceMusicSampling)
+    } else {
+      // Yue2 validation (parity with audio:generate — same hard errors).
+      const cotMelodyOrFull = yue2Sampling.cot === 'melody' || yue2Sampling.cot === 'full'
+      // Style = the composer prompt (parity with audio:generate — a non-empty
+      // prompt ALWAYS wins; the debug preview must match the spawn flag-for-flag).
+      if (typeof req.prompt === 'string' && req.prompt.trim()) {
+        yue2Sampling.style = req.prompt.trim()
+      }
+      // Style is REQUIRED by the CLI (parity with audio:generate).
+      if (!(typeof yue2Sampling.style === 'string' && yue2Sampling.style.trim())) {
+        throw new Error('Yue2 requires a style prompt. Set it in Music sampling or use the prompt box.')
+      }
+      if (req.seed != null) {
+        if (!Number.isInteger(req.seed) || req.seed < 0 || req.seed > Number.MAX_SAFE_INTEGER) {
+          throw new Error(
+            `Seed must be an integer between 0 and ${Number.MAX_SAFE_INTEGER} (got ${String(req.seed)}).`
+          )
+        }
+      }
+      if (yue2Sampling.cfg != null && (yue2Sampling.cfg < 0 || yue2Sampling.cfg > 20)) {
+        throw new Error(`guidance_scale must be between 0 and 20 (got ${String(yue2Sampling.cfg)}).`)
+      }
+      for (const [label, v] of [
+        ['abc_top_p', yue2Sampling.abcTopP],
+        ['semantic_top_p', yue2Sampling.semanticTopP]
+      ] as const) {
+        if (v != null && !(v > 0 && v <= 1)) {
+          throw new Error(`${label} must be in (0, 1] (got ${String(v)}).`)
+        }
+      }
+      for (const [label, v] of [
+        ['abc_temperature', yue2Sampling.abcTemperature],
+        ['semantic_temperature', yue2Sampling.semanticTemperature]
+      ] as const) {
+        if (v != null && v < 0) throw new Error(`${label} must be ≥ 0 (got ${String(v)}).`)
+      }
+      if (
+        yue2Sampling.abcMinTokens != null &&
+        yue2Sampling.abcMaxTokens != null &&
+        yue2Sampling.abcMaxTokens < yue2Sampling.abcMinTokens
+      ) {
+        throw new Error('abc_max_tokens must be ≥ abc_min_tokens.')
+      }
+      if (
+        yue2Sampling.semanticMinTokens != null &&
+        yue2Sampling.semanticMaxTokens != null &&
+        yue2Sampling.semanticMaxTokens < yue2Sampling.semanticMinTokens
+      ) {
+        throw new Error('semantic_max_tokens must be ≥ semantic_min_tokens.')
+      }
+      if (
+        yue2Sampling.narOverlapFrames != null &&
+        yue2Sampling.narWindowFrames != null &&
+        yue2Sampling.narOverlapFrames >= yue2Sampling.narWindowFrames
+      ) {
+        throw new Error('nar_overlap_frames must be less than nar_window_frames.')
+      }
+      // B1 prefix coupling (toast + omit, parity with audio:generate).
+      if (
+        cotMelodyOrFull &&
+        (yue2ResolvedPatch.semanticPrefixText || yue2ResolvedPatch.semanticPrefixFilePath) &&
+        !yue2ResolvedPatch.abcText &&
+        !yue2ResolvedPatch.abcFilePath
+      ) {
+        log.warn('[audio:preview] With cot=melody|full, a semantic prefix requires an ABC score — the prefix flag was omitted.')
+        yue2ResolvedPatch.semanticPrefixText = undefined
+        yue2ResolvedPatch.semanticPrefixFilePath = undefined
+      }
+      // stop_after rules (A5) + the semantic⇒export_semantic force.
+      if (yue2Sampling.stopAfter === 'abc' || yue2Sampling.stopAfter === 'semantic') {
+        if (!cotMelodyOrFull) {
+          throw new Error(`stop_after=${yue2Sampling.stopAfter} requires cot=melody or cot=full.`)
+        }
+        if (yue2ResolvedPatch.abcText || yue2ResolvedPatch.abcFilePath) {
+          throw new Error(
+            `stop_after=${yue2Sampling.stopAfter} does not accept an external ABC input (abc / abc_file) — remove one.`
+          )
+        }
+        if (yue2Sampling.stopAfter === 'semantic') yue2Sampling.exportSemantic = 'true'
+      }
+      // Selected VAE probe (D5 — same fan-out dest as audio:generate).
+      if (yue2Sampling.vaeGguf === 'f16' || yue2Sampling.vaeGguf === 'f32') {
+        const vaeFile = join(
+          dirname(models.pathFor('diffusion', req.model, req.modelProvider, FAMILY, undefined)),
+          `yue2-vae-${yue2Sampling.vaeGguf}.gguf`
+        )
+        if (!existsSync(vaeFile)) {
+          throw new Error(
+            `The selected VAE (yue2-vae-${yue2Sampling.vaeGguf}.gguf) is missing from the model directory. Download it in Settings → Models.`
+          )
+        }
+      }
     }
     const session = sessions.get(req.sessionId)
     let musicLoraPath: string | undefined
-    const savedLora = isAceMusic ? undefined : session?.inputs?.musicLora?.path
+    const savedLora = isAceMusic || isYue2 ? undefined : session?.inputs?.musicLora?.path
     if (typeof savedLora === 'string' && savedLora.trim() && existsSync(savedLora.trim())) musicLoraPath = savedLora.trim()
     const modelPath = models.pathFor(
       'diffusion',
@@ -3409,10 +3853,11 @@ export function registerIpc(): void {
     if (!binary) throw new Error('Audio runtime is not installed.')
     const resolvedReq: AudioGenerationRequest = {
       ...req,
+      ...yue2ResolvedPatch,
       sampling,
       audioInputPath,
       audioReferencePath,
-      musicLora: isAceMusic ? undefined : musicLoraPath,
+      musicLora: isAceMusic || isYue2 ? undefined : musicLoraPath,
       musicLoraScale: !isAceMusic ? session?.inputs?.musicLoraScale ?? null : null
     }
     const args = buildAudioArgs(resolvedReq, {

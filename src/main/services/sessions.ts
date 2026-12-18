@@ -7,7 +7,7 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { SCHEDULER_MODEL_DEFAULT, isValidSeed, normalizeAceMusicOverrides, normalizeAceStepOverrides } from '@shared/types'
+import { SCHEDULER_MODEL_DEFAULT, isValidSeed, normalizeAceMusicOverrides, normalizeAceStepOverrides, normalizeYue2Overrides } from '@shared/types'
 import type { AdetailerSettings, ChatMessage, LoraApplyMode, Session, SessionControlNet, SessionInputs, SessionIpAdapter, SessionLora } from '@shared/types'
 import { dataRoot } from './data'
 
@@ -365,10 +365,20 @@ export function createSessionsService(): SessionsService {
     // - musicLora: { path } object stores the path VERBATIM (no save-time
     //   existence check — staleness is handled at resolve time in the audio
     //   handler); null CLEARS. musicLoraScale: finite number or null.
+    // Yue2 (plans/yue2-support.md Phase 5): the THIRD snapshot slot
+    // musicYue2Sampling — a family change clears BOTH ACE slots; writing the
+    // yue2 slot leaves the ACE slots to the handler's three-way clear. The
+    // yue2 composer fields (abc / semantic prefix / nar noise / artifacts dir)
+    // store verbatim with musicLyrics' clear semantics.
     if (patch.family === 'ace_music') {
       if (patch.musicSampling !== undefined) delete merged.musicSampling
+      if (patch.musicYue2Sampling !== undefined) delete merged.musicYue2Sampling
+    } else if (patch.family === 'yue2') {
+      if (patch.musicSampling !== undefined) delete merged.musicSampling
+      if (patch.musicAceMusicSampling !== undefined) delete merged.musicAceMusicSampling
     } else if (patch.family === 'ace_step_1_5' && patch.model !== undefined) {
       if (patch.musicAceMusicSampling !== undefined) delete merged.musicAceMusicSampling
+      if (patch.musicYue2Sampling !== undefined) delete merged.musicYue2Sampling
     }
     if (patch.musicSampling === null) {
       delete merged.musicSampling
@@ -379,6 +389,18 @@ export function createSessionsService(): SessionsService {
       delete merged.musicAceMusicSampling
     } else if (patch.musicAceMusicSampling && typeof patch.musicAceMusicSampling === 'object') {
       merged.musicAceMusicSampling = normalizeAceMusicOverrides(patch.musicAceMusicSampling, merged.musicAceMusicSampling)
+    }
+    if (patch.musicYue2Sampling === null) {
+      delete merged.musicYue2Sampling
+    } else if (patch.musicYue2Sampling && typeof patch.musicYue2Sampling === 'object') {
+      merged.musicYue2Sampling = normalizeYue2Overrides(patch.musicYue2Sampling, merged.musicYue2Sampling)
+    }
+    for (const key of ['abcText', 'abcFilePath', 'semanticPrefixText', 'semanticPrefixFilePath', 'narNoiseFilePath', 'artifactsDir'] as const) {
+      const v = patch[key]
+      if (typeof v !== 'string') continue
+      const t = v.trim()
+      if (t) merged[key] = t
+      else delete merged[key]
     }
     if (typeof patch.musicAudioInput === 'string') {
       const t = patch.musicAudioInput.trim()

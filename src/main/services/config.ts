@@ -839,6 +839,83 @@ export function validateHubConfig(cfg: unknown): string | undefined {
         }
       }
     }
+    // Optional entry-level dependencies block (yue2): companion files that
+    // live in the SAME repo and must land BESIDE the quant GGUFs. `vae` is a
+    // catalog-shaped VAE list (url required; catalog[] items follow the
+    // repo.diffusion[].catalog[] rules); `others[]` are direct sidecar URLs
+    // fanned out at download time (url + dirname required).
+    const deps = dobj['dependencies']
+    if (deps !== undefined && deps !== null) {
+      if (typeof deps !== 'object' || Array.isArray(deps)) {
+        return `repo.diffusion[${i}].dependencies must be an object when present`
+      }
+      const drow = deps as Record<string, unknown>
+      const dv = drow['vae']
+      if (dv !== undefined && dv !== null) {
+        if (typeof dv !== 'object' || Array.isArray(dv)) {
+          return `repo.diffusion[${i}].dependencies.vae must be an object when present`
+        }
+        const dvo = dv as Record<string, unknown>
+        if (typeof dvo['url'] !== 'string' || dvo['url'] === '') {
+          return `repo.diffusion[${i}].dependencies.vae.url must be a non-empty string`
+        }
+        if (dvo['path'] !== undefined && (typeof dvo['path'] !== 'string' || dvo['path'].trim() === '')) {
+          return `repo.diffusion[${i}].dependencies.vae.path must be a non-empty string when present`
+        }
+        if (dvo['default'] !== undefined && (typeof dvo['default'] !== 'string' || dvo['default'] === '')) {
+          return `repo.diffusion[${i}].dependencies.vae.default must be a non-empty string when present`
+        }
+        const vcat = dvo['catalog']
+        if (!Array.isArray(vcat) || vcat.length === 0) {
+          return `repo.diffusion[${i}].dependencies.vae.catalog must be a non-empty array`
+        }
+        for (let j = 0; j < vcat.length; j++) {
+          const item = vcat[j]
+          if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+            return `repo.diffusion[${i}].dependencies.vae.catalog[${j}] must be an object`
+          }
+          const io = item as Record<string, unknown>
+          for (const key of ['name', 'label']) {
+            const v = io[key]
+            if (typeof v !== 'string' || v === '') {
+              return `repo.diffusion[${i}].dependencies.vae.catalog[${j}].${key} must be a non-empty string`
+            }
+          }
+          const items = io['items']
+          if (!Array.isArray(items) || items.length === 0) {
+            return `repo.diffusion[${i}].dependencies.vae.catalog[${j}].items must be a non-empty array`
+          }
+          for (let k = 0; k < items.length; k++) {
+            const fo = items[k]
+            if (fo === null || typeof fo !== 'object' || Array.isArray(fo)) {
+              return `repo.diffusion[${i}].dependencies.vae.catalog[${j}].items[${k}] must be an object`
+            }
+            if (typeof (fo as Record<string, unknown>)['file'] !== 'string' || (fo as Record<string, unknown>)['file'] === '') {
+              return `repo.diffusion[${i}].dependencies.vae.catalog[${j}].items[${k}].file must be a non-empty string`
+            }
+          }
+        }
+      }
+      const others = drow['others']
+      if (others !== undefined && others !== null) {
+        if (!Array.isArray(others)) {
+          return `repo.diffusion[${i}].dependencies.others must be an array when present`
+        }
+        for (let j = 0; j < others.length; j++) {
+          const o = others[j]
+          if (o === null || typeof o !== 'object' || Array.isArray(o)) {
+            return `repo.diffusion[${i}].dependencies.others[${j}] must be an object`
+          }
+          const oo = o as Record<string, unknown>
+          if (typeof oo['url'] !== 'string' || oo['url'] === '') {
+            return `repo.diffusion[${i}].dependencies.others[${j}].url must be a non-empty string`
+          }
+          if (typeof oo['dirname'] !== 'string' || oo['dirname'] === '') {
+            return `repo.diffusion[${i}].dependencies.others[${j}].dirname must be a non-empty string`
+          }
+        }
+      }
+    }
   }
 
   // repo.lora — optional (older overrides without it stay valid); present must

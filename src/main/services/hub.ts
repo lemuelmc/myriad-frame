@@ -352,6 +352,55 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
     // per-file sizes would cost one HEAD per row for display sugar only.
     const catalogItems = Array.isArray(d.catalog) ? d.catalog : []
     if (catalogItems.length > 0) {
+      // Entry-level `dependencies` block (yue2): VAE companion rows + sidecar
+      // fan-out. Detection stamp on the main rows so the download-time fan-out
+      // can detect it even from a stale-cached catalog row; the FRESH hub
+      // config remains the source of truth for the target pass.
+      const deps = d.dependencies
+      const hasDeps = Boolean(deps && (deps.vae || (Array.isArray(deps.others) && deps.others.length > 0)))
+      if (hasDeps && deps?.vae) {
+        // Resolve dependencies.vae into extra `audio_vae` rows (same shape as
+        // the repo.audio_vae loop below) — but with a DEST OVERRIDE so the
+        // file lands in the family dir beside the quant GGUFs (the CLI
+        // resolves component paths relative to --model; absolute paths are
+        // rejected). Every existence probe of these rows must target the
+        // override dest, never pathFor's `data/models/audio_vae/…` location.
+        const dv = deps.vae
+        const depRepo = dv.url === d.url ? repo : source.repoFromUrl(dv.url)
+        const depSource = dv.url === d.url ? source : (getSourceForEntry(dv.url) ?? source)
+        const rawDepPath = typeof dv.path === 'string' ? dv.path.trim() : ''
+        const depRootOnly = rawDepPath !== ''
+        for (const item of Array.isArray(dv.catalog) ? dv.catalog : []) {
+          if (item === null || typeof item !== 'object') continue
+          for (const f of Array.isArray(item.items) ? item.items : []) {
+            if (f === null || typeof f !== 'object' || typeof f.file !== 'string' || f.file === '') continue
+            const depPath = depSource.normalizeFilePath?.(f.file) ?? f.file
+            const depName = depPath.split('/').pop() ?? depPath
+            const depUrl = depSource.resolveUrl(depRepo, depPath)
+            const size = depRootOnly ? 0 : await headSize(depUrl)
+            entries.push({
+              id: `audio_vae:${d.family}:${depName}`,
+              type: 'audio_vae' as ModelType,
+              diffusionType: d.family,
+              name: depName,
+              label: item.label ? item.label : depName,
+              url: depUrl,
+              size,
+              quant: quantFromName(depName),
+              repo: depRepo,
+              provider: d.provider,
+              hubName: d.name,
+              source: depSource.name,
+              isDefault: typeof dv.default === 'string' && dv.default === item.name,
+              dependencies: true,
+              // D5: the family dir beside the quant GGUFs, NOT pathFor's
+              // per-type audio_vae location (relative to the models root).
+              destOverride: `diffusion/${d.family}/${d.provider}/${depName}`
+            })
+            dispatchedEntries++
+          }
+        }
+      }
       for (const item of catalogItems) {
         if (item === null || typeof item !== 'object') continue
         const items = Array.isArray(item.items) ? item.items : []
@@ -383,6 +432,7 @@ export async function buildCatalog(onProgress?: (msg: string) => void): Promise<
             useAs,
             groupId: item.name,
             ...(requires ? { requires } : {}),
+            ...(hasDeps ? { dependencies: true } : {}),
             ...(d.description ? { description: d.description } : {})
           })
           dispatchedEntries++
@@ -1887,6 +1937,14 @@ export interface CatalogMeta {
    splitFileName?: string
    /** The repo slug (e.g. 'PixArt-alpha/PixArt-Sigma-XL-2-1024-MS') — needed to resolve per-file URLs. */
    repo?: string
+   /**
+    * Download destination override (yue2 VAE rows): the family dir the file
+    * must land in beside the quant GGUFs (relative to the models root).
+    * Threaded to the download layer instead of the per-type location.
+    */
+   destOverride?: string
+   /** Entry-level `dependencies` block detection hint (yue2). */
+   dependencies?: boolean
  }
  
  export function catalogMetaForUrl(url: string, type?: ModelType): CatalogMeta | undefined {
@@ -1899,7 +1957,9 @@ export interface CatalogMeta {
      hubName: e.hubName,
      splitFiles: e.splitFiles,
      splitFileName: e.splitFileName,
-     repo: e.repo
+     repo: e.repo,
+     destOverride: e.destOverride,
+     dependencies: e.dependencies
    }
  }
 
@@ -2026,6 +2086,13 @@ export interface CompanionTarget {
   /** The CONFIGURED family these targets belong to (the `requires` item's
    *  `from`) — the requester's own slot the download must land in. */
   family: string
+  /**
+   * Download destination override (yue2 dependencies): a path relative to
+   * the models root (e.g. `diffusion/yue2/audio_cpp/sidecars/foo.json`) —
+   * honored by the download layer INSTEAD of the per-type family dir, so
+   * sidecars land in `<family dir>/sidecars/` and VAEs beside the GGUFs.
+   */
+  destOverride?: string
 }
 
 /**
@@ -2183,6 +2250,79 @@ export function requiresCompanionTargets(diffusionType: string, hubName?: string
         if (seen.has(t.url)) continue
         seen.add(t.url)
         out.push(t)
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * The entry-level `dependencies` download targets for a diffusion entry —
+ * the sidecar files (`dependencies.others[]`, direct resolve/main URLs) with
+ * a dest override rooting them at `<family dir>/<dirname>/<basename>`, plus
+ * the VAE companions (`dependencies.vae` catalog) with a dest override into
+ * the family dir beside the quant GGUFs (D5 — the CLI rejects absolute
+ * component paths, so they must NOT land in the audio_vae per-type location).
+ * Read entirely from the FRESH hub config (the requiresCompanionTargets
+ * design), so the download fan-out works while the cached catalog is stale.
+ */
+export function dependenciesTargets(diffusionType: string, hubName?: string): CompanionTarget[] {
+  const pool = loadHubConfig().repo.diffusion
+  const entry =
+    (hubName ? pool.find((d) => d.family === diffusionType && d.name === hubName) : undefined) ??
+    pool.find((d) => d.family === diffusionType)
+  const deps = entry?.dependencies
+  if (!deps || typeof deps !== 'object') return []
+  const out: CompanionTarget[] = []
+  const seen = new Set<string>()
+  const familyDir = `diffusion/${entry!.family}/${entry!.provider}`
+  // Sidecars: direct URLs, no repo/path composition.
+  for (const o of Array.isArray(deps.others) ? deps.others : []) {
+    if (o === null || typeof o !== 'object') continue
+    const url = typeof o.url === 'string' ? o.url : ''
+    const dirname = typeof o.dirname === 'string' && o.dirname !== '' ? o.dirname : undefined
+    if (!url || !dirname) continue
+    const base = url.split('/').pop() ?? url
+    if (!base || seen.has(url)) continue
+    seen.add(url)
+    out.push({
+      type: 'diffusion' as ModelType,
+      url,
+      name: base,
+      provider: entry!.provider,
+      family: entry!.family,
+      destOverride: `${familyDir}/${dirname}/${base}`
+    })
+  }
+  // VAE companions: catalog items resolved through the entry's source.
+  const dv = deps.vae
+  if (dv && typeof dv === 'object') {
+    const url = typeof dv.url === 'string' ? dv.url : ''
+    if (url) {
+      const source = getSourceForEntry(url)
+      if (!source) {
+        console.warn(`[hub] dependencies.vae entry "${entry!.name}" (${url}): no model source for this URL's host — skipping`)
+      } else {
+        const depRepo = source.repoFromUrl(url)
+        for (const item of Array.isArray(dv.catalog) ? dv.catalog : []) {
+          if (item === null || typeof item !== 'object') continue
+          for (const f of Array.isArray(item.items) ? item.items : []) {
+            if (f === null || typeof f !== 'object' || typeof f.file !== 'string' || f.file === '') continue
+            const p = source.normalizeFilePath?.(f.file) ?? f.file
+            const base = p.split('/').pop() ?? p
+            const depUrl = source.resolveUrl(depRepo, p)
+            if (seen.has(depUrl)) continue
+            seen.add(depUrl)
+            out.push({
+              type: 'audio_vae' as ModelType,
+              url: depUrl,
+              name: base,
+              provider: entry!.provider,
+              family: entry!.family,
+              destOverride: `${familyDir}/${base}`
+            })
+          }
+        }
       }
     }
   }

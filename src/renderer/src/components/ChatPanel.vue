@@ -21,7 +21,8 @@ import type {
   SessionControlNet,
   SessionLora,
   SessionSamplingOverride,
-  AdetailerSettings
+  AdetailerSettings,
+  Yue2SamplingValues
 } from '@shared/types'
 import {
   ACE_MUSIC_SAMPLING_KEY_MAP,
@@ -30,6 +31,7 @@ import {
   ACE_STEP_SAMPLING_KEY_MAP,
   DOWNLOAD_ABORTED_MESSAGE,
   FALLBACK_SAMPLING,
+  YUE2_SAMPLING_KEY_MAP,
   applySamplingOverrides,
   isValidSeed,
   normalizeAceStepOverrides,
@@ -190,6 +192,14 @@ const musicSampling = ref<AceStepSamplingValues | null>(null)
 const musicAceMusicSampling = ref<AceMusicSamplingValues | null>(null)
 const musicAudioInput = ref('')
 const musicAudioReference = ref('')
+// Yue2 (plans/yue2-support.md) — the THIRD family's sampling snapshot slot,
+// plus the D8 composer-side yue2 field: inline ABC text + a picked score.abc
+// path (mutually exclusive, gated on cot=melody|full). Style (the positive
+// prompt) now lives in the composer. All persisted per session through the
+// sessions.setInputs whitelist + the persistInputs merge arms below.
+const musicYue2Sampling = ref<Yue2SamplingValues | null>(null)
+const abcText = ref('')
+const abcFilePath = ref('')
 
 /** Resolution identity — width+height, matching how restores match entries. */
 function sameResolution(
@@ -246,13 +256,41 @@ function persistInputs(sessionId: string | null, patch: SessionInputs): void {
       delete merged.musicAceMusicSampling
     }
   }
+  // Yue2 snapshot (plans/yue2-support.md Phase 6, site 5 / B3) — the renderer
+  // twin of the sessions.ts whitelist arm; same JSON round-trip guard.
+  if (patch.musicYue2Sampling !== undefined) {
+    if (patch.musicYue2Sampling) {
+      merged.musicYue2Sampling = JSON.parse(JSON.stringify(patch.musicYue2Sampling)) as Yue2SamplingValues
+    } else {
+      delete merged.musicYue2Sampling
+    }
+  }
   // Family-change sibling clear (Risk #6): when the patch carries a family,
   // the OTHER family's snapshot key is dropped from the pending merge so a
-  // stale snapshot never feeds the wrong family's send.
+  // stale snapshot never feeds the wrong family's send. Yue2 clears BOTH ACE
+  // slots (it is the third family — the same stale-snapshot guard ipc.ts and
+  // sessions.ts apply).
   if (patch.family === 'ace_music') {
     delete merged.musicSampling
+    delete merged.musicYue2Sampling
   } else if (patch.family === 'ace_step_1_5' || patch.family === 'ace_step1_5') {
     delete merged.musicAceMusicSampling
+    delete merged.musicYue2Sampling
+  } else if (patch.family === 'yue2') {
+    delete merged.musicSampling
+    delete merged.musicAceMusicSampling
+  }
+  // Yue2 composer fields (D8) — merged like musicLyrics so the debounced
+  // flush persists them alongside the model pick; empty/invalid ⇒ delete
+  // (clear-on-empty, same pattern as the music fields above). Style (the
+  // positive prompt) now lives in the composer.
+  if (patch.abcText !== undefined) {
+    if (patch.abcText.trim()) merged.abcText = patch.abcText
+    else delete merged.abcText
+  }
+  if (patch.abcFilePath !== undefined) {
+    if (patch.abcFilePath.trim()) merged.abcFilePath = patch.abcFilePath
+    else delete merged.abcFilePath
   }
   if (patch.musicAudioInput !== undefined) {
     if (patch.musicAudioInput.trim()) merged.musicAudioInput = patch.musicAudioInput
@@ -361,11 +399,20 @@ const diffusionType = computed(() => modelEntry.value?.diffusionType ?? '')
  *  belongs to the ACE Music family; 'ace_step_1_5' otherwise (the pre-dispatch
  *  default). composerFamily is the restore-time fallback for the window before
  *  modelEntry resolves. */
-const composerFamily = ref<'ace_music' | 'ace_step_1_5' | null>(null)
+const composerFamily = ref<'ace_music' | 'ace_step_1_5' | 'yue2' | null>(null)
 const isAceMusicFamily = computed(() => {
   const dt = modelEntry.value?.diffusionType
   if (typeof dt === 'string' && dt.trim() === 'ace_music') return true
   return !dt && composerFamily.value === 'ace_music'
+})
+/** Yue2 family (plans/yue2-support.md Phase 6) — the THIRD music family; the
+ *  catalog stamps diffusionType 'yue2' (exact string), composerFamily is the
+ *  restore-time fallback for the window before modelEntry resolves (same shape
+ *  as isAceMusicFamily). */
+const isYue2Family = computed(() => {
+  const dt = modelEntry.value?.diffusionType
+  if (typeof dt === 'string' && dt.trim() === 'yue2') return true
+  return !dt && composerFamily.value === 'yue2'
 })
 
 const isMusicMode = computed(() => {
@@ -488,6 +535,13 @@ const sampling = computed(() => {
 const canGeneratePrompt = computed(() => {
   const text = prompt.value.trim()
   if (text) return true
+  // Yue2 send-guard rebind (plans/yue2-support.md Phase 6): the prompt IS the
+  // style (main-side fallback), and lyrics are optional (instrumental) — so a
+  // lyrics-only request stays sendable.
+  if (isYue2Family.value) {
+    if (musicLyrics.value.trim()) return true
+    return false
+  }
   return sampling.value?.positive_prompt.required === false
 })
 // Per-session negative prompt (empty ⇒ inherit the global default).
@@ -1673,6 +1727,12 @@ watch(
     composerFamily.value = restoreFamily
     musicSampling.value = inputs?.musicSampling ?? null
     musicAceMusicSampling.value = inputs?.musicAceMusicSampling ?? null
+    // Yue2 snapshot + composer fields (plans/yue2-support.md Phase 6, site 4)
+    // — restored on EVERY branch like the other music state; restoreFamily
+    // passes the 'yue2' string through unchanged (NO new mapping needed).
+    musicYue2Sampling.value = inputs?.musicYue2Sampling ?? null
+    abcText.value = inputs?.abcText ?? ''
+    abcFilePath.value = inputs?.abcFilePath ?? ''
     musicAudioInput.value = inputs?.musicAudioInput ?? ''
     musicAudioReference.value = inputs?.musicAudioReference ?? ''
     if (!inputs || !inputs.model) {
@@ -2254,7 +2314,13 @@ async function generateMusic(): Promise<void> {
     return
   }
   const text = prompt.value.trim()
-  if (!text) {
+  // Yue2 send-guard rebind (plans/yue2-support.md Phase 6): the prompt box is
+  // HIDDEN in yue2 music mode and lyrics are optional — the required surface
+  // is style (the sampling snapshot's style field); lyrics alone is also
+  // accepted (the CLI requires style OR lyrics in practice — the handler's
+  // style-required check toasts when neither is present). ACE families keep
+  // the prompt-required guard.
+  if (!isYue2Family.value && !text) {
     toast('Enter a prompt', 'error')
     return
   }
@@ -2303,10 +2369,18 @@ async function generateMusic(): Promise<void> {
       // DataCloneError ("An object could not be cloned") on Proxies — the
       // JSON round-trip guarantees a plain, clone-safe copy.
       ...(musicSamplingSnapshot.value ? { sampling: JSON.parse(JSON.stringify(musicSamplingSnapshot.value)) } : {}),
+      // Yue2 composer fields (plans/yue2-support.md D8) — inline ABC +
+      // score.abc path (mutually exclusive, gated on cot=melody|full), and
+      // style (the positive prompt). All resolved/stale-checked by the handler.
+      ...(isYue2Family.value && abcText.value.trim() ? { abcText: abcText.value.trim() } : {}),
+      ...(isYue2Family.value && abcFilePath.value.trim() ? { abcFilePath: abcFilePath.value.trim() } : {}),
+      // Yue2 style (the positive prompt) = the composer prompt itself — main
+      // falls back to req.prompt when the snapshot has no style of its own.
       // Music audio channels (D3a virtual keys) — .wav-only single values
-      // (ACE-Step only; ACE Music has no audio channels, D4).
-      ...(isAceMusicFamily ? {} : musicAudioInput.value.trim() ? { audioInputPath: musicAudioInput.value.trim() } : {}),
-      ...(isAceMusicFamily ? {} : musicAudioReference.value.trim() ? { audioReferencePath: musicAudioReference.value.trim() } : {}),
+      // (ACE-Step only; ACE Music has no audio channels, D4; yue2 has NO
+      // audio channels — C1, the buttons are hidden AND the spreads exclude it).
+      ...(isAceMusicFamily.value || isYue2Family.value ? {} : musicAudioInput.value.trim() ? { audioInputPath: musicAudioInput.value.trim() } : {}),
+      ...(isAceMusicFamily.value || isYue2Family.value ? {} : musicAudioReference.value.trim() ? { audioReferencePath: musicAudioReference.value.trim() } : {}),
       model: modelEntry.value.name,
       diffusionType: modelEntry.value.diffusionType,
       modelProvider: modelEntry.value.provider,
@@ -2371,8 +2445,12 @@ async function previewMusic(): Promise<void> {
       ...(hubEntryNameFor(modelEntry.value) ? { diffusionName: hubEntryNameFor(modelEntry.value) } : {}),
       // Same DataCloneError guard as generateMusic — plain copy, never a Proxy.
       sampling: musicSamplingSnapshot.value ? JSON.parse(JSON.stringify(musicSamplingSnapshot.value)) : undefined,
-      audioInputPath: isAceMusicFamily ? undefined : musicAudioInput.value || undefined,
-      audioReferencePath: isAceMusicFamily ? undefined : musicAudioReference.value || undefined
+      // Yue2 composer fields (parity with generateMusic — C1 excludes the
+      // audio channels for yue2 too). Style = the prompt (main-side fallback).
+      ...(isYue2Family.value && abcText.value.trim() ? { abcText: abcText.value.trim() } : {}),
+      ...(isYue2Family.value && abcFilePath.value.trim() ? { abcFilePath: abcFilePath.value.trim() } : {}),
+      audioInputPath: isAceMusicFamily.value || isYue2Family.value ? undefined : musicAudioInput.value || undefined,
+      audioReferencePath: isAceMusicFamily.value || isYue2Family.value ? undefined : musicAudioReference.value || undefined
     })
     previewCommand.value = res.command
   } catch (err) {
@@ -2538,9 +2616,11 @@ async function onSaveControlNet(draft: SessionControlNet | null): Promise<void> 
   controlNetOpen.value = false
 }
 
-/** The family's materialized snapshot — the send/preview/popover source. */
-const musicSamplingSnapshot = computed<AceStepSamplingValues | AceMusicSamplingValues | null>(() =>
-  isAceMusicFamily.value ? musicAceMusicSampling.value : musicSampling.value
+/** The family's materialized snapshot — the send/preview/popover source.
+ *  Yue2 (plans/yue2-support.md Phase 6, site 1) reads the THIRD slot; the
+ *  family is fixed at model selection, so exactly one slot is ever live. */
+const musicSamplingSnapshot = computed<AceStepSamplingValues | AceMusicSamplingValues | Yue2SamplingValues | null>(() =>
+  isAceMusicFamily.value ? musicAceMusicSampling.value : isYue2Family.value ? musicYue2Sampling.value : musicSampling.value
 )
 
 /** Client-side twin of the audio:generate ACE Music validation set (plan
@@ -2582,22 +2662,82 @@ function validateAceMusicClientSide(): boolean {
   return true
 }
 
+/** Client-side twin of the audio:generate yue2 validation set (plans/yue2-support.md
+ *  A7 + Risk 10) — toasts the first violation and returns false. Mirrors the
+ *  handler's checks: top_p ∈ (0,1], temps ≥ 0, max_tokens ≥ min_tokens (max=0 is
+ *  LEGAL when min=0 — no >0 check), nar_overlap_frames < nar_window_frames, and
+ *  the inline semanticPrefixText JSON array of ints in [0, 32768). Seed uses the
+ *  shared isValidSeed guard (yue2's [0, 2^63) seed range exceeds JS safe integers;
+ *  the handler rejects above MAX_SAFE_INTEGER). Duration is skipped — yue2 has no
+ *  duration CLI flag (C1b). */
+function validateYue2ClientSide(): boolean {
+  const s = musicYue2Sampling.value
+  if (!s) return true
+  const topPCheck = (label: string, v: number | null | undefined): boolean => {
+    if (v == null) return true
+    if (typeof v !== 'number' || !(v > 0) || v > 1) {
+      toast(`${label} must be in (0, 1] (got ${String(v)}).`, 'error')
+      return false
+    }
+    return true
+  }
+  const tempCheck = (label: string, v: number | null | undefined): boolean => {
+    if (v == null) return true
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+      toast(`${label} must be a finite number ≥ 0 (got ${String(v)}).`, 'error')
+      return false
+    }
+    return true
+  }
+  if (!topPCheck('ABC top-p (abc_top_p)', s.abcTopP ?? null)) return false
+  if (!topPCheck('semantic top-p (semantic_top_p)', s.semanticTopP ?? null)) return false
+  if (!tempCheck('ABC temperature (abc_temperature)', s.abcTemperature ?? null)) return false
+  if (!tempCheck('semantic temperature (semantic_temperature)', s.semanticTemperature ?? null)) return false
+  // max_tokens ≥ min_tokens when both set (max=0 legal only when min=0 — the
+  // plain ≥ comparison covers that without a >0 check).
+  if (s.abcMaxTokens != null && s.abcMinTokens != null && s.abcMaxTokens < s.abcMinTokens) {
+    toast(`abc_max_tokens (${s.abcMaxTokens}) must be ≥ abc_min_tokens (${s.abcMinTokens}).`, 'error')
+    return false
+  }
+  if (s.semanticMaxTokens != null && s.semanticMinTokens != null && s.semanticMaxTokens < s.semanticMinTokens) {
+    toast(`semantic_max_tokens (${s.semanticMaxTokens}) must be ≥ semantic_min_tokens (${s.semanticMinTokens}).`, 'error')
+    return false
+  }
+  if (s.narOverlapFrames != null && s.narWindowFrames != null && s.narOverlapFrames >= s.narWindowFrames) {
+    toast(`nar_overlap_frames (${s.narOverlapFrames}) must be < nar_window_frames (${s.narWindowFrames}).`, 'error')
+    return false
+  }
+  if (!musicSeedRandom.value && !isValidSeed(musicSeed.value)) {
+    toast(`Seed must be an integer between 0 and ${SEED_MAX} (got ${String(musicSeed.value)}).`, 'error')
+    return false
+  }
+  return true
+}
+
 /** Music popover rows (Risk #13): the resolved music sampling — route +
  *  seed/duration (composer-owned) + every SET value of the family's snapshot,
  *  labeled from the matching shared key map. Empty snapshot ⇒ route +
  *  seed/duration only (the descriptor defaults apply). ACE Music has NO
- *  route/audio/LoRA rows (D4). */
+ *  route/audio/LoRA rows (D4); yue2 has NO route (no task-route), NO duration
+ *  (no CLI flag — C1b), NO audio-channel rows (C1) and NO ACE-Step LoRA row
+ *  (yue2 LoRA rides the sampling snapshot's ar_lora/nar_lora fields). */
 const musicSamplingRows = computed(() => {
   const rows: { label: string; value: string; title?: string }[] = []
   const aceMusic = isAceMusicFamily.value
-  if (!aceMusic) rows.push({ label: 'Route', value: musicRoute.value })
+  const yue2 = isYue2Family.value
+  // Route row: ACE-Step only (C1b — yue2 has no task-route; ACE Music D4).
+  if (!aceMusic && !yue2) rows.push({ label: 'Route', value: musicRoute.value })
   rows.push({ label: 'Seed', value: isValidSeed(musicSeed.value) ? `fixed ${musicSeed.value}` : 'random' })
-  rows.push({ label: 'Duration', value: musicDuration.value && musicDuration.value > 0 ? `${musicDuration.value} s` : 'auto' })
+  // Duration row: yue2 has NO duration CLI flag (plans/yue2-support.md Phase 6
+  // — the row would always read "auto"), so it is hidden for yue2.
+  if (!yue2) rows.push({ label: 'Duration', value: musicDuration.value && musicDuration.value > 0 ? `${musicDuration.value} s` : 'auto' })
   const s = musicSamplingSnapshot.value
   if (s) {
     const keyMap: Record<string, string> = aceMusic
       ? (ACE_MUSIC_SAMPLING_KEY_MAP as unknown as Record<string, string>)
-      : (ACE_STEP_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+      : yue2
+        ? (YUE2_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+        : (ACE_STEP_SAMPLING_KEY_MAP as unknown as Record<string, string>)
     for (const [field, value] of Object.entries(s)) {
       if (value == null || value === '') continue
       // Reverse-lookup a label from the key map (field → json key).
@@ -2608,7 +2748,9 @@ const musicSamplingRows = computed(() => {
       rows.push({ label, value: String(value) })
     }
   }
-  if (!aceMusic) {
+  // Audio-channel + ACE-Step LoRA rows: ACE-Step only (C1 — yue2 has no audio
+  // channels; ACE Music D4).
+  if (!aceMusic && !yue2) {
     if (musicAudioInput.value) rows.push({ label: 'Source audio', value: baseName(musicAudioInput.value), title: musicAudioInput.value })
     if (musicAudioReference.value) rows.push({ label: 'Reference audio', value: baseName(musicAudioReference.value), title: musicAudioReference.value })
     const loraPath = sessionsStore.active?.inputs?.musicLora?.path
@@ -2620,20 +2762,23 @@ const musicSamplingRows = computed(() => {
 })
 
 /** Music sampling dialog Save (plans/ace-step-sampling-support.md Phase 6 +
- *  plans/ace-music-sampling-support.md): the dialog's materialized snapshot
- *  (already normalized — a PLAIN object, never a reactive Proxy) persists as
- *  the family-specific session.inputs slot (musicSampling for ACE-Step,
- *  musicAceMusicSampling for ACE Music); null (Reset) clears it. */
-async function onSaveMusicSampling(snapshot: AceStepSamplingValues | AceMusicSamplingValues | null): Promise<void> {
+ *  plans/ace-music-sampling-support.md + plans/yue2-support.md Phase 6,
+ *  site 2): the dialog's materialized snapshot (already normalized — a PLAIN
+ *  object, never a reactive Proxy) persists as the family-specific
+ *  session.inputs slot (musicSampling for ACE-Step, musicAceMusicSampling for
+ *  ACE Music, musicYue2Sampling for yue2); null (Reset) clears it. */
+async function onSaveMusicSampling(snapshot: AceStepSamplingValues | AceMusicSamplingValues | Yue2SamplingValues | null): Promise<void> {
   const id = sessionsStore.activeId
   if (!id) return
   const aceMusic = isAceMusicFamily.value
+  const yue2 = isYue2Family.value
   if (aceMusic) musicAceMusicSampling.value = snapshot as AceMusicSamplingValues | null
+  else if (yue2) musicYue2Sampling.value = snapshot as Yue2SamplingValues | null
   else musicSampling.value = snapshot as AceStepSamplingValues | null
   // JSON round-trip: setInputs ships `snapshot` over IPC (structured clone) —
   // guarantee a plain clone-safe copy even if the dialog ever emits a
   // reactive reference (DataCloneError: "An object could not be cloned").
-  const key = aceMusic ? 'musicAceMusicSampling' : 'musicSampling'
+  const key = aceMusic ? 'musicAceMusicSampling' : yue2 ? 'musicYue2Sampling' : 'musicSampling'
   await sessionsStore.setInputs(id, { [key]: JSON.parse(JSON.stringify(snapshot)) } as SessionInputs)
   musicSamplingOpen.value = false
 }
@@ -2739,6 +2884,18 @@ function onMusicLora(pick: { path: string; scale: number | null }): void {
     musicLoraScale: pick.scale
   })
 }
+/** Yue2 top-level request fields (moved from composer to sampling dialog):
+ *  persist the four fields emitted by MusicSamplingDialog on Save. */
+function onMusicYue2Fields(fields: { semanticPrefixText: string; semanticPrefixFilePath: string; narNoiseFilePath: string; artifactsDir: string }): void {
+  const id = sessionsStore.activeId
+  if (!id) return
+  persistInputs(id, {
+    semanticPrefixText: fields.semanticPrefixText || undefined,
+    semanticPrefixFilePath: fields.semanticPrefixFilePath || undefined,
+    narNoiseFilePath: fields.narNoiseFilePath || undefined,
+    artifactsDir: fields.artifactsDir || undefined
+  })
+}
 
 /** Music channel pickers (.wav-only — NOT the image-side audioPath/audioRefPaths
  *  pickers, which accept mp3/ogg/flac and ride gen:start). Single-valued
@@ -2763,6 +2920,29 @@ async function addMusicAudioReference(): Promise<void> {
 function clearMusicAudioReference(): void {
   musicAudioReference.value = ''
   persistInputs(sessionsStore.activeId, { musicAudioReference: '' })
+}
+
+/** Yue2 ABC-conditioning pickers (D8 / A3 / A4): score.abc file, semantic-
+ *  prefix JSON file, NAR noise file (.bin) and the artifacts directory.
+ *  abc / abc_file and semantic_prefix / semantic_prefix_file are MUTUALLY
+ *  EXCLUSIVE — picking a file clears the inline text (and vice versa, via the
+ *  onAbcTextInput / onSemanticPrefixTextInput handlers below). All four persist
+ *  through persistInputs (the renderer-side twin of the sessions.ts whitelist). */
+async function pickAbcFile(): Promise<void> {
+  const picked = await window.api.pickMedia([{ name: 'ABC score', extensions: ['abc'] }])
+  if (!picked.length) return
+  abcFilePath.value = picked[0]
+  abcText.value = ''
+  persistInputs(sessionsStore.activeId, { abcFilePath: picked[0], abcText: '' })
+}
+function clearAbcFilePath(): void {
+  abcFilePath.value = ''
+  persistInputs(sessionsStore.activeId, { abcFilePath: '' })
+}
+function onAbcTextInput(): void {
+  // Inline ABC text takes the slot — clear a picked abc_file (mutual exclusion).
+  abcFilePath.value = ''
+  persistInputs(sessionsStore.activeId, { abcText: abcText.value, abcFilePath: '' })
 }
 
 /**
@@ -2807,11 +2987,15 @@ const musicRoute = computed<string>(() => {
  *  (D3). Audio-requiring routes (complete / extract / cover / lego / repaint)
  *  always surface the channel: their spawn validates a source file, so the
  *  overlay/composer buttons are the user's way to supply one. */
+// C1 (plans/yue2-support.md): yue2 has NO audio channels — the buttons are
+// hidden AND the send-path spreads exclude yue2, so no audio channel ever
+// reaches a yue2 request (the `!isAceMusicFamily` check alone would LEAK the
+// ACE-Step buttons into the yue2 composer).
 const musicAllowAudioInput = computed(
-  () => !isAceMusicFamily.value && isMusicMode.value && musicRoute.value !== 'text2music' && (appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show ?? appStore.configs?.sampling?.ace_step1_5?.audio_input?.show) === true
+  () => !isAceMusicFamily.value && !isYue2Family.value && isMusicMode.value && musicRoute.value !== 'text2music' && (appStore.configs?.sampling?.ace_step_1_5?.audio_input?.show ?? appStore.configs?.sampling?.ace_step1_5?.audio_input?.show) === true
 )
 const musicAllowAudioReference = computed(
-  () => !isAceMusicFamily.value && isMusicMode.value && appStore.configs?.sampling?.ace_step_1_5?.audio_reference?.show === true
+  () => !isAceMusicFamily.value && !isYue2Family.value && isMusicMode.value && appStore.configs?.sampling?.ace_step_1_5?.audio_reference?.show === true
 )
 
 /** Route-aware send validation (D3) — mirrors the audio:generate handler's
@@ -2821,6 +3005,9 @@ const musicAllowAudioReference = computed(
 function validateMusicRoute(): boolean {
   if (isAceMusicFamily.value) {
     return validateAceMusicClientSide()
+  }
+  if (isYue2Family.value) {
+    return validateYue2ClientSide()
   }
   const s = musicSampling.value
   const r = musicRoute.value
@@ -3369,10 +3556,26 @@ function fmtBytes(n: number): string {
                 </button>
               </div>
             </div>
+            <!-- Yue2 artifact rows (D9 / Risk 9): score.abc / semantic.json
+                 attached by the audio:generate onDone probe. These render as a
+                 SIBLING of image-wrap so they show even when the run produced
+                 NO audio (stop_after=abc|semantic artifact-only runs) — with
+                 an explicit "no audio produced" note in that case. -->
+            <div v-if="m.abcPath || m.semanticPath" class="yue2-artifacts">
+              <div v-if="m.abcPath" class="yue2-artifact-row">
+                <span class="chip-label mono" :title="m.abcPath">♫ {{ mediaBaseName(m.abcPath) }}</span>
+                <button class="icon" title="Save score…" @click="saveMediaFileAs(m.abcPath!)">Save score</button>
+              </div>
+              <div v-if="m.semanticPath" class="yue2-artifact-row">
+                <span class="chip-label mono" :title="m.semanticPath">▤ {{ mediaBaseName(m.semanticPath) }}</span>
+                <button class="icon" title="Save semantic…" @click="saveMediaFileAs(m.semanticPath!)">Save semantic</button>
+              </div>
+              <div v-if="!m.image" class="status muted">No audio produced (artifact-only run)</div>
+            </div>
             <div v-if="m.status === 'stopped'" class="status muted">Generation stopped</div>
             <div v-if="m.status === 'error'" class="status error">Generation failed — details in Settings → Logs</div>
           </div>
-          <div v-if="m.text || m.role === 'user' || (m.role === 'assistant' && m.image) || m.status === 'error' || m.status === 'stopped'" class="msg-actions">
+          <div v-if="m.text || m.role === 'user' || (m.role === 'assistant' && m.image) || (m.role === 'assistant' && (m.abcPath || m.semanticPath)) || m.status === 'error' || m.status === 'stopped'" class="msg-actions">
             <button
               v-if="m.text"
               class="msg-copy"
@@ -3486,6 +3689,7 @@ function fmtBytes(n: number): string {
           ></textarea>
           <div class="music-opts">
             <label
+              v-if="!isYue2Family"
               class="music-opt"
               :title="isAceMusicFamily
                 ? 'Track duration in seconds (0.08–600, decimals allowed) — empty applies the CLI default. Live-synced with the Music sampling dialog’s duration row (shared session.inputs.musicDuration storage).'
@@ -3542,6 +3746,51 @@ function fmtBytes(n: number): string {
               </button>
             </label>
           </div>
+          <!-- Yue2 ABC-conditioning section (D8 / A3 / A4): inline ABC text +
+               abc_file picker (MUTUALLY EXCLUSIVE — see onAbcTextInput /
+               pickAbcFile), semantic prefix text/file, NAR noise file and the
+               optional artifacts directory. ABC inputs only apply when the
+               sampling override sets cot=melody|full (the dialog owns cot);
+               the section hides otherwise so the composer never offers inputs
+               the spawn would drop. All values persist through the
+               sessions.setInputs whitelist (abcText/abcFilePath/
+               semanticPrefixText/semanticPrefixFilePath/narNoiseFilePath/
+               artifactsDir). -->
+          <div
+            v-if="isYue2Family && (musicYue2Sampling?.cot === 'melody' || musicYue2Sampling?.cot === 'full')"
+            class="yue2-abc"
+          >
+            <textarea
+              v-model="abcText"
+              class="music-lyrics"
+              rows="2"
+              placeholder="ABC score (inline — optional; a picked .abc file takes the slot)"
+              :disabled="busy"
+              @input="onAbcTextInput()"
+            ></textarea>
+            <div class="music-opts">
+              <div class="yue2-file-row">
+                <span class="music-opt-label">abc_file</span>
+                <span v-if="abcFilePath" class="chip-label mono" :title="abcFilePath">{{ mediaBaseName(abcFilePath) }}</span>
+                <button
+                  v-if="abcFilePath"
+                  class="icon"
+                  title="Clear abc_file"
+                  aria-label="Clear abc_file"
+                  :disabled="busy"
+                  @click="clearAbcFilePath()"
+                >×</button>
+                <button
+                  v-else
+                  class="icon"
+                  title="Pick abc_file (.abc)"
+                  aria-label="Pick abc_file"
+                  :disabled="busy"
+                  @click="pickAbcFile()"
+                >…</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="composer-main">
@@ -3549,7 +3798,7 @@ function fmtBytes(n: number): string {
             ref="textareaEl"
             v-model="prompt"
             rows="1"
-            :placeholder="isMusicMode ? 'Describe the music you want to create…' : 'Describe the image you want to create…'"
+            :placeholder="isYue2Family ? 'Style prompt (required — e.g. upbeat pop, female vocals)' : isMusicMode ? 'Describe the music you want to create…' : 'Describe the image you want to create…'"
             :disabled="busy || enhancing"
             :class="{ 'drag-over': dragActive, 'enhance-busy': enhancing }"
             @input="autoGrow()"
@@ -3577,7 +3826,7 @@ function fmtBytes(n: number): string {
             </svg>
             Preview
           </button>
-          <button v-if="appStore.configs?.application.debug?.preview && isMusicMode && modelEntry" class="gen-btn preview-btn" :disabled="!prompt.trim() || busy" @click="previewMusic()" title="Show full audiocpp_cli command line without running">
+          <button v-if="appStore.configs?.application.debug?.preview && isMusicMode && modelEntry" class="gen-btn preview-btn" :disabled="(isYue2Family ? !canGeneratePrompt : !prompt.trim()) || busy" @click="previewMusic()" title="Show full audiocpp_cli command line without running">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
               <circle cx="12" cy="12" r="3" />
@@ -4108,11 +4357,12 @@ function fmtBytes(n: number): string {
     <MusicSamplingDialog
       v-if="musicSamplingOpen"
       :session-name="sessionsStore.active?.name ?? ''"
-      :family="isAceMusicFamily ? 'ace_music' : 'ace_step_1_5'"
+      :family="isAceMusicFamily ? 'ace_music' : isYue2Family ? 'yue2' : 'ace_step_1_5'"
       @save="onSaveMusicSampling"
       @seed="onMusicSeed"
       @duration="onMusicDuration"
       @lora="onMusicLora"
+      @yue2Fields="onMusicYue2Fields"
       @close="musicSamplingOpen = false"
     />
     <LoraDialog
@@ -4516,6 +4766,41 @@ function fmtBytes(n: number): string {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
+}
+/* Yue2 ABC / extras sections (D8 / A3 / A4) — vertical stack of file rows
+   inside the music composer, plus the artifact rows on assistant messages. */
+.yue2-abc {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.yue2-abc .music-opts {
+  flex-direction: column;
+  gap: 6px;
+}
+.yue2-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.yue2-file-row .icon {
+  min-width: 22px;
+  font-size: 13px;
+}
+.yue2-artifacts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.yue2-artifact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.yue2-artifact-row .icon {
+  font-size: 11px;
+  padding: 2px 8px;
 }
 .music-opt {
   display: inline-flex;

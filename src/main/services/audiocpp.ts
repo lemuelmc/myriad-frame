@@ -9,7 +9,8 @@ import { ChildProcess, spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { ACE_STEP_ROUTE_ELIGIBILITY } from '@shared/types'
-import type { AceMusicSamplingValues, AceStepSamplingValues, AudioGenerationRequest } from '@shared/types'
+import type { AceMusicSamplingValues, AceStepSamplingValues, AudioGenerationRequest, Yue2SamplingValues } from '@shared/types'
+import { dirname } from 'node:path'
 import { dataRoot } from './data'
 
 /** data/output — the shared output root (sdcli.ts's outputDir convention). */
@@ -158,12 +159,17 @@ function isAceMusicFamily(diffusionType: string | null | undefined): boolean {
 
 /**
  * Family dispatch for the audiocpp_cli argument list (plans/
- * ace-music-sampling-support.md D1): `ace_music` → buildAceMusicArgs(),
- * anything else → buildAceStepArgs() (behavior unchanged). NO arg is
- * pre-quoted for the spawn — see makeArgHelpers.
+ * ace-music-sampling-support.md D1 + plans/yue2-support.md D1): three-way —
+ * `ace_music` → buildAceMusicArgs(), `yue2` → buildYue2Args(), anything else
+ * → buildAceStepArgs() (behavior unchanged). NO arg is pre-quoted for the
+ * spawn — see makeArgHelpers.
  */
 export function buildAudioArgs(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
-  return isAceMusicFamily(req.diffusionType) ? buildAceMusicArgs(req, paths) : buildAceStepArgs(req, paths)
+  if (isAceMusicFamily(req.diffusionType)) return buildAceMusicArgs(req, paths)
+  if (typeof req.diffusionType === 'string' && req.diffusionType.trim() === 'yue2') {
+    return buildYue2Args(req, paths)
+  }
+  return buildAceStepArgs(req, paths)
 }
 
 /**
@@ -437,6 +443,167 @@ function buildAceMusicArgs(req: AudioGenerationRequest, paths: AudioCppPaths): s
     )
   )
   // Streaming saves the completed result to --out — always present.
+  args.push('--out', paths.output)
+  return args
+}
+
+/**
+ * Yue2-3B argument list (plans/yue2-support.md Phase 5):
+ * `--task gen --family yue2` — NO --task-route (single task), lyrics via the
+ * top-level `--lyrics` flag (optional — instrumental runs omit it; NO --text —
+ * the style prompt rides `--request-option style=`), request options carry the
+ * sampling knobs + ABC/semantic conditioning, session options carry the
+ * `yue2.`-prefixed weight types / perf / LoRA keys. NO --threads (the CLI
+ * default is a reasonable machine-aware value — the plan deliberately omits it).
+ * Uniform emit-when-set (D1b) with the family's documented exceptions:
+ * - `native` IS a VALID weight type (ACE Music precedent — the ACE-Step
+ *   wtOk native-rejection does NOT apply; only 'none'/empty omits).
+ * - `--seed` is ALWAYS emitted (the CLI default is a FIXED 1234; the value is
+ *   clamped below 2^53 — the doc's [0, 2^63) range exceeds JS safe integers,
+ *   so a precision-lost value must never reach the CLI).
+ * - `--out` stays LAST (parity with both shipped builders).
+ * - abc/abc_file are emitted ONLY when cot=melody|full (D8/Risk 7 — the
+ *   handler already validated; this gate keeps the logged line honest).
+ * - `--out-dir` when collectArtifacts (D9/A4 — artifactsDir override else the
+ *   session output dir; the ONLY source of --out-dir, so no probe finds
+ *   artifacts when it is absent).
+ */
+function buildYue2Args(req: AudioGenerationRequest, paths: AudioCppPaths): string[] {
+  const s: Yue2SamplingValues = req.sampling ?? {}
+  const args: string[] = [
+    '--task', 'gen',
+    '--family', 'yue2',
+    '--model', paths.model,
+    '--backend', paths.backend
+  ]
+  // Sampling-driven `--backend` override (same replace-in-place pattern as
+  // both shipped builders): 'auto' = the app-side detection baked into
+  // paths.backend; explicit tokens replace the detected token in place.
+  const backendChoice = typeof s.backend === 'string' ? s.backend.trim() : ''
+  if (backendChoice && backendChoice !== 'auto') {
+    const backendIdx = args.indexOf('--backend')
+    if (backendIdx >= 0) args[backendIdx + 1] = backendChoice
+    else args.push('--backend', backendChoice)
+  }
+  const { pushReq, pushSess } = makeArgHelpers(args, 'yue2.')
+  const cotMelodyOrFull = s.cot === 'melody' || s.cot === 'full'
+
+  // Optional lyrics (primary text input — instrumental runs omit the flag).
+  const lyrics = req.lyrics?.trim()
+  if (lyrics) args.push('--lyrics', lyrics)
+
+  // ---------- request options (style → sampling knobs → artifacts → ABC/
+  // semantic conditioning; emission order is cosmetic — grouped per yue2.md's
+  // tables: Request → Sampling → Session) ----------
+  // Style: the handler maps req.prompt → sampling.style (ipc.ts), but as a
+  // defensive fallback the builder also falls back to req.prompt directly —
+  // the CLI REQUIRES a non-empty style, and the prompt box IS the style
+  // surface in the yue2 composer (plans/yue2-support.md Phase 6).
+  const style = str(s.style) ? (s.style as string) : (str(req.prompt) ? (req.prompt as string) : '')
+  if (style) pushReq('style', style, str, (x) => x as string)
+  pushReq('cot', s.cot, str, (x) => x as string)
+  pushReq('num_inference_steps', s.steps, num, (x) => String(x))
+  pushReq('guidance_scale', s.cfg, num, (x) => String(x))
+  pushReq('lyrics_guidance_scale', s.lyricsGuidanceScale, num, (x) => String(x))
+  // export_semantic: INDEPENDENT of collectArtifacts (A1) — controls ONLY the
+  // flag; the 'none' sentinel is already null upstream.
+  if (s.exportSemantic === 'true' || s.exportSemantic === 'false') {
+    pushReq('export_semantic', s.exportSemantic, str, (x) => x as string)
+  }
+  pushReq('stop_after', s.stopAfter, str, (x) => x as string)
+  // ABC + semantic sampling knobs (A7 ranges validated handler-side).
+  pushReq('abc_temperature', s.abcTemperature, num, (x) => String(x))
+  pushReq('abc_top_p', s.abcTopP, num, (x) => String(x))
+  pushReq('abc_top_k', s.abcTopK, num, (x) => String(x))
+  pushReq('abc_repetition_penalty', s.abcRepetitionPenalty, num, (x) => String(x))
+  pushReq('abc_penalty_window', s.abcPenaltyWindow, num, (x) => String(x))
+  pushReq('abc_min_tokens', s.abcMinTokens, num, (x) => String(x))
+  pushReq('abc_max_tokens', s.abcMaxTokens, num, (x) => String(x))
+  pushReq('semantic_temperature', s.semanticTemperature, num, (x) => String(x))
+  pushReq('semantic_top_p', s.semanticTopP, num, (x) => String(x))
+  pushReq('semantic_top_k', s.semanticTopK, num, (x) => String(x))
+  pushReq('semantic_repetition_penalty', s.semanticRepetitionPenalty, num, (x) => String(x))
+  pushReq('semantic_penalty_window', s.semanticPenaltyWindow, num, (x) => String(x))
+  pushReq('semantic_min_tokens', s.semanticMinTokens, num, (x) => String(x))
+  pushReq('semantic_max_tokens', s.semanticMaxTokens, num, (x) => String(x))
+  // ABC conditioning — GATED on cot=melody|full (D8/Risk 7 — meaningless and
+  // rejected with cot=off; the handler already validated, this is the
+  // emission-side gate so the logged line can't drift). abc and abc_file are
+  // mutually exclusive (the one-at-a-time UI + handler enforce it).
+  if (cotMelodyOrFull) {
+    pushReq('abc', req.abcText, str, (x) => x as string)
+    pushReq('abc_file', req.abcFilePath, str, (x) => x as string)
+  }
+  // semantic prefix (inline OR file — A3; the handler enforces the mutual
+  // exclusion + the B1 cot coupling before spawn).
+  pushReq('semantic_prefix', req.semanticPrefixText, str, (x) => x as string)
+  if (!str(req.semanticPrefixText)) {
+    pushReq('semantic_prefix_file', req.semanticPrefixFilePath, str, (x) => x as string)
+  }
+  pushReq('nar_noise_file', req.narNoiseFilePath, str, (x) => x as string)
+
+  // ---------- session options (yue2. prefix) ----------
+  // Weight types: 'native' is VALID for yue2 — only 'none'/empty omits (the
+  // normalizer folds 'none' → null, so a plain str guard suffices).
+  pushSess('weight_type', s.weightType, str, (x) => x as string)
+  pushSess('model_weight_type', s.modelWeightType, str, (x) => x as string)
+  pushSess('vae_weight_type', s.vaeWeightType, str, (x) => x as string)
+  // VAE component pick (D5): the descriptor value f16|f32 maps to the
+  // fan-out basename yue2-vae-<x>.gguf (the file must exist in the family dir
+  // beside the GGUF — the handler probes it before spawn).
+  if (s.vaeGguf === 'f16' || s.vaeGguf === 'f32') {
+    pushSess('vae_gguf', `yue2-vae-${s.vaeGguf}.gguf`, str, (x) => x as string)
+  }
+  pushSess('attention', s.attention, str, (x) => x as string)
+  pushSess('perf_mode', s.perfMode, str, (x) => x as string)
+  // Booleans defaulting FALSE emit only when true:
+  if (s.packedProjections === true) pushSess('packed_projections', true, () => true, () => 'true')
+  if (s.memSaver === true) pushSess('mem_saver', true, () => true, () => 'true')
+  if (s.narPrefixCache === true) pushSess('nar_prefix_cache', true, () => true, () => 'true')
+  if (s.compactKv === true) pushSess('compact_kv', true, () => true, () => 'true')
+  // Integer knobs (all default null = omit):
+  pushSess('kv_cache_alignment', s.kvCacheAlignment, num, (x) => String(x))
+  pushSess('vae_tile_frames', s.vaeTileFrames, num, (x) => String(x))
+  pushSess('attention_tile_rows', s.attentionTileRows, num, (x) => String(x))
+  pushSess('model_weight_context_mb', s.modelWeightContextMb, num, (x) => String(x))
+  pushSess('vae_weight_context_mb', s.vaeWeightContextMb, num, (x) => String(x))
+  pushSess('ar_prefill_graph_arena_mb', s.arPrefillGraphArenaMb, num, (x) => String(x))
+  pushSess('ar_decode_graph_arena_mb', s.arDecodeGraphArenaMb, num, (x) => String(x))
+  pushSess('nar_graph_arena_mb', s.narGraphArenaMb, num, (x) => String(x))
+  pushSess('vae_graph_arena_mb', s.vaeGraphArenaMb, num, (x) => String(x))
+  pushSess('nar_window_frames', s.narWindowFrames, num, (x) => String(x))
+  pushSess('nar_overlap_frames', s.narOverlapFrames, num, (x) => String(x))
+  // AR/NAR LoRA (A6 — absolute paths; the handler resolves stale paths and
+  // OMITS them; scales emit when finite (0 = disabled) alongside a path).
+  if (str(s.arLora)) {
+    pushSess('ar_lora', s.arLora, str, (x) => x as string)
+    if (num(s.arLoraScale)) pushSess('ar_lora_scale', s.arLoraScale, num, (x) => String(x))
+  }
+  if (str(s.narLora)) {
+    pushSess('nar_lora', s.narLora, str, (x) => x as string)
+    if (num(s.narLoraScale)) pushSess('nar_lora_scale', s.narLoraScale, num, (x) => String(x))
+  }
+
+  // ---------- artifact collection (D9/A4): the ONLY --out-dir source ----------
+  if (s.collectArtifacts === true) {
+    const outDir = str(req.artifactsDir) ? (req.artifactsDir as string) : dirname(paths.output)
+    mkdirSync(outDir, { recursive: true })
+    args.push('--out-dir', outDir)
+  }
+
+  // ---------- seed + output ----------
+  // Always emit a seed — the CLI default is a FIXED 1234, so random mode must
+  // keep emitting one (the sd-cli fixed-42 precedent). yue2.md's range is
+  // [0, 2^63) — EXCEEDS JS safe integers, so clamp above Number.MAX_SAFE_INTEGER
+  // explicitly (never send a precision-lost integer).
+  args.push(
+    '--seed',
+    String(
+      typeof req.seed === 'number' && Number.isFinite(req.seed) && req.seed >= 0
+        ? Math.floor(Math.min(req.seed, Number.MAX_SAFE_INTEGER))
+        : randomSeed()
+    )
+  )
   args.push('--out', paths.output)
   return args
 }

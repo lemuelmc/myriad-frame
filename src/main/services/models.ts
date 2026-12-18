@@ -20,6 +20,7 @@ import {
   catalogBundleForUrl,
   catalogEntriesForType,
   requiresCompanionTargets,
+  dependenciesTargets,
   createHubService
 } from './hub'
 import type { CatalogMeta } from './hub'
@@ -81,7 +82,7 @@ export interface ModelsService {
    * `data/models/<type>/` (e.g. 'unsloth' → `data/models/diffusion/unsloth/`).
    * Falls back to the legacy flat layout when omitted.
    */
-  download: (type: ModelType, url: string, onProgress: (downloadedBytes: number, totalBytes: number) => void, provider?: string, force?: boolean, family?: string) => Promise<string>
+  download: (type: ModelType, url: string, onProgress: (downloadedBytes: number, totalBytes: number) => void, provider?: string, force?: boolean, family?: string, destOverride?: string) => Promise<string>
   /**
    * Delete ONE installed file when context is supplied; the legacy
    * delete-all-matches sweep only when no context is (no renderer call site
@@ -126,7 +127,13 @@ async function downloadSingleViaSource(
   /** The REQUESTER's model family — wins over the catalog meta's when present
    *  (a shared URL can be claimed by several families' rows; the destination
    *  must be the requester's own slot). */
-  family?: string
+  family?: string,
+  /**
+   * Destination override threaded from a companion/dependency target (yue2
+   * sidecars + VAE): a path relative to the models root where the file must
+   * land INSTEAD of the per-type family dir. Absent for plain downloads.
+   */
+  destOverride?: string
 ): Promise<string> {
   // ONE catalog lookup for everything this download needs (model-collision-
   // hardening plan §2.3): the stored-filename override (`meta.name` — for
@@ -171,10 +178,27 @@ async function downloadSingleViaSource(
       filename: splitName,
       diffusionType: family ?? meta?.diffusionType,
       headers,
-      split: { files, name: splitName }
+      split: { files, name: splitName },
+      ...(destOverride !== undefined ? { destOverride } : {})
     })
   }
   if (source) {
+    // The default source delegation ignores destPath (the manager owns the
+    // destination) — route overrides through the manager directly so the
+    // short-circuit + fresh-download dests never disagree. This is the yue2
+    // dependency fan-out path (sidecars + VAE companions): the destOverride
+    // keeps them in the family dir instead of the per-type location.
+    if (destOverride !== undefined && destOverride !== '') {
+      const headers = source.getAuthHeaders
+        ? await source.getAuthHeaders(meta?.repo ?? source.repoFromUrl(url)).catch(() => ({}))
+        : {}
+      return downloadModel(type, url, provider, force, {
+        filename: meta?.name,
+        diffusionType: family ?? meta?.diffusionType,
+        headers,
+        destOverride
+      })
+    }
     // org/repo slug, derived by the source itself (repoFromUrl — the inverse
     // of resolveUrl) so the auth follow-up (model-downloader-auth.md) looks
     // tokens up by this exact slug. A generic scheme+host strip would be
@@ -197,7 +221,8 @@ async function downloadSingleViaSource(
   }
   return downloadModel(type, url, provider, force, {
     filename: meta?.name,
-    diffusionType: family ?? meta?.diffusionType
+    diffusionType: family ?? meta?.diffusionType,
+    ...(destOverride !== undefined ? { destOverride } : {})
   })
 }
 
@@ -239,12 +264,15 @@ export async function downloadViaSource(
   /** The REQUESTER's model family — threaded to the destination so a shared
    *  URL always lands in (and short-circuits against) the requester's own
    *  family slot; the requires fan-out's companions carry their own. */
-  family?: string
+  family?: string,
+  /** Destination override for the CLICKED file only (yue2 dependencies —
+   *  the fan-out targets carry their own per-target override). */
+  destOverride?: string
 ): Promise<string> {
   const bundle = catalogBundleForUrl(url)
   const clicked = bundle.find((e) => e.url === url) ?? bundle[0] ?? { url }
   const companions = bundle.filter((e) => e.url !== clicked.url)
-  const result = await downloadSingleViaSource(type, clicked.url, provider, force, family)
+  const result = await downloadSingleViaSource(type, clicked.url, provider, force, family, destOverride)
   for (const c of companions) {
     void downloadSingleViaSource(type, c.url, provider, false).catch((err: unknown) => {
       console.warn(
@@ -269,6 +297,20 @@ export async function downloadViaSource(
           (err: unknown) => {
             console.warn(
               `[models] requires companion download failed (${t.name}): ${(err as Error)?.message ?? String(err)}`
+            )
+          }
+        )
+      }
+      // Entry-level dependencies fan-out (yue2): sidecars + VAE companions
+      // with dest overrides into the family dir (D4/D5). Also read from the
+      // FRESH hub config; the `diffusion`-typed sidecar targets re-enter this
+      // block once, but the manager's URL-keyed join + short-circuit dedupe
+      // the double queue (the same pattern the requires fan-out relies on).
+      for (const t of dependenciesTargets(dt, meta?.hubName)) {
+        void downloadSingleViaSource(t.type, t.url, t.provider ?? provider, false, t.family, t.destOverride).catch(
+          (err: unknown) => {
+            console.warn(
+              `[models] dependencies download failed (${t.name}): ${(err as Error)?.message ?? String(err)}`
             )
           }
         )
@@ -549,7 +591,8 @@ export function createModelsService(): ModelsService {
     _onProgress: (downloadedBytes: number, totalBytes: number) => void,
     provider = 'default',
     force = false,
-    family?: string
+    family?: string,
+    destOverride?: string
   ): Promise<string> {
     // Route through the source-aware chokepoint: the resolved model source
     // (stamped CatalogEntry.source hint first, then URL-host match) owns the
@@ -558,8 +601,9 @@ export function createModelsService(): ModelsService {
     // manager remains the sole source of model progress (models.ts does not
     // broadcast). `family` — the requester's own family — threads through so
     // a shared URL always lands in (and short-circuits against) the
-    // requester's own family slot.
-    return downloadViaSource(type, url, provider, force, family)
+    // requester's own family slot. `destOverride` (yue2 dependencies) routes
+    // the file to a path relative to the models root instead.
+    return downloadViaSource(type, url, provider, force, family, destOverride)
   }
 
   /**

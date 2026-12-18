@@ -193,6 +193,29 @@ export interface HubDiffusionEntry {
    * emitted per item file (stamped `useAs` + `groupId`).
    */
   catalog?: HubDiffusionCatalogItem[]
+  /**
+   * Optional entry-level dependencies (yue2 today): companion files that live
+   * in the SAME repo as the main GGUF and must land BESIDE it on disk (the
+   * CLI resolves component paths relative to `--model`). Unlike the `requires`
+   * block (which resolves through the global `repo.*` companion sections),
+   * these are entry-local:
+   * - `vae`: a VAE catalog (same shape as `catalog[]`) emitted as extra
+   *   `audio_vae` rows whose download dest is OVERRIDDEN to the family dir
+   *   beside the quant GGUFs (never `data/models/audio_vae/…`); `default`
+   *   names a catalog item and pre-selects the row.
+   * - `others`: direct `resolve/main` URLs of sidecar files (JSON/tiktoken)
+   *   fanned out at download time into `<family dir>/<dirname>/<basename>`.
+   */
+  dependencies?: {
+    vae?: {
+      url: string
+      path?: string
+      /** catalog item name pre-selected as the default VAE (e.g. the f16 row) */
+      default?: string
+      catalog: HubDiffusionCatalogItem[]
+    }
+    others?: { url: string; dirname: string }[]
+  }
 }
 
 /** One selectable quant of a diffusion `catalog[]` entry (MoE pair). */
@@ -1194,6 +1217,21 @@ export interface CatalogEntry {
   splitFiles?: string[]
   /** The combined output filename for a split-file entry. */
   splitFileName?: string
+  /**
+   * Detection hint: the source hub entry carries an entry-level
+   * `dependencies` block (VAE companions + sidecars). Stamped by buildCatalog
+   * on every row of that entry so the download-time fan-out can detect it
+   * even from a stale-cached catalog row; the FRESH hub config remains the
+   * source of truth for the target pass (requiresCompanionTargets pattern).
+   */
+  dependencies?: boolean
+  /**
+   * Download destination override (yue2 VAE rows): the family-scoped dir the
+   * file must land in BESIDE the quant GGUFs (relative to the models root,
+   * e.g. `diffusion/yue2/audio_cpp/yue2-vae-f16.gguf`). Honored by the
+   * download + existence-probe paths INSTEAD of pathFor's per-type location.
+   */
+  destOverride?: string
 }
 
 export interface HubCatalog {
@@ -1234,6 +1272,13 @@ export interface ChatMessage {
   videoReferencePaths?: string[]
   /** source video path (seedvr_upscale) — display-only */
   videoInputPath?: string
+  /** yue2 artifact: collected ABC score path (assistant; collect_artifacts +
+   *  the CLI wrote score.abc — plans/yue2-support.md D9; absent when the run
+   *  produced no score, e.g. cot=off) */
+  abcPath?: string
+  /** yue2 artifact: collected semantic-token export path (assistant; requires
+   *  export_semantic=true on the run — A1 independent; absent tolerated) */
+  semanticPath?: string
   status?: 'ok' | 'stopped' | 'error'
   /** legacy only — raw error text is no longer persisted or rendered; errors live in the log + toasts */
   error?: string
@@ -1548,6 +1593,25 @@ export interface SessionInputs {
    *  snapshot and an ACE Music snapshot never overwrite each other; the OTHER
    *  slot is cleared when the session's family changes (Risk #6). */
   musicAceMusicSampling?: AceMusicSamplingValues | null
+  /** materialized Yue2 sampling snapshot (MusicSamplingDialog Save — yue2
+   *  descriptor defaults ⊕ user edits); null clears. THIRD slot
+   *  (plans/yue2-support.md Phase 5) — writing it clears BOTH ACE slots so a
+   *  family switch can never restore a stale snapshot. */
+  musicYue2Sampling?: Yue2SamplingValues | null
+  /** yue2 inline ABC conditioning text (D8 — mutual-exclusion with abcFilePath
+   *  is enforced at send; empty clears) */
+  abcText?: string
+  /** yue2 picked score.abc path (D8; stale paths toast + omit at resolve time) */
+  abcFilePath?: string
+  /** yue2 inline semantic-token prefix (JSON array of ints in [0, 32768)) */
+  semanticPrefixText?: string
+  /** yue2 picked semantic-prefix file path (stale/invalid ⇒ toast + omit) */
+  semanticPrefixFilePath?: string
+  /** yue2 raw float32 NAR noise file path (stale path ⇒ toast + omit) */
+  narNoiseFilePath?: string
+  /** yue2 custom artifacts directory override (A4 — empty/absent ⇒ the
+   *  session output dir) */
+  artifactsDir?: string
   /** source-audio WAV path (route-dependent `--audio`); non-empty existing
    *  path stores, empty clears (musicLyrics' clear semantics) */
   musicAudioInput?: string
@@ -1961,12 +2025,37 @@ export interface AudioGenerationRequest {
   modelProvider?: string
   /** the hub.json diffusion entry's `name` (e.g. 'audio_cpp_ace_step1_5_turbo') — pins the EXACT entry */
   diffusionName?: string
-  /** resolved effective sampling payload — ACE-Step (plans/ace-step-sampling-support.md D1)
-   *  or ACE Music (plans/ace-music-sampling-support.md D2). The audio handler picks the
-   *  normalizer/merge by `diffusionType` (ace_music ⇒ effectiveAceMusicSampling +
-   *  buildAceMusicArgs) and hands it to buildAudioArgs; duration/seed are NOT part of
+  /** resolved effective sampling payload — ACE-Step (plans/ace-step-sampling-support.md D1),
+   *  ACE Music (plans/ace-music-sampling-support.md D2), or Yue2 (plans/yue2-support.md D2).
+   *  The audio handler picks the normalizer/merge by `diffusionType` (ace_music ⇒
+   *  effectiveAceMusicSampling + buildAceMusicArgs; yue2 ⇒ effectiveYue2Sampling +
+   *  buildYue2Args) and hands it to buildAudioArgs; duration/seed are NOT part of
    *  it (top-level fields above, D1). */
-  sampling?: AceStepSamplingValues | AceMusicSamplingValues
+  sampling?: AceStepSamplingValues | AceMusicSamplingValues | Yue2SamplingValues
+  /** yue2 inline ABC conditioning text → `--request-option abc=<text>` (D8 —
+   *  ONLY meaningful with cot=melody|full; the handler omits it otherwise, and
+   *  it is mutually exclusive with abcFilePath — one-at-a-time) */
+  abcText?: string
+  /** yue2 picked score.abc path → `--request-option abc_file=<path>` (D8 —
+   *  existence-checked at spawn; a stale path toasts + omits the flag) */
+  abcFilePath?: string
+  /** yue2 inline semantic-token prefix (JSON array of ints in [0, 32768)) →
+   *  `--request-option semantic_prefix=<json>` (A3 — parse-validated at spawn;
+   *  mutually exclusive with semanticPrefixFilePath; B1 — with cot=melody|full
+   *  a prefix REQUIRES abc/abc_file, toast + omit when violated) */
+  semanticPrefixText?: string
+  /** yue2 picked semantic-prefix file path →
+   *  `--request-option semantic_prefix_file=<path>` (A3 — stale/invalid ⇒
+   *  toast + omit; ABSENT when the inline semanticPrefixText is set) */
+  semanticPrefixFilePath?: string
+  /** yue2 raw float32 NAR noise file →
+   *  `--request-option nar_noise_file=<path>` (A3 — shaped [frames, 64];
+   *  stale path ⇒ toast + omit) */
+  narNoiseFilePath?: string
+  /** yue2 custom artifacts directory override → `--out-dir <dir>` when
+   *  collect_artifacts (A4 — empty/absent ⇒ the session output dir); the
+   *  onDone artifact probe stays session-scoped */
+  artifactsDir?: string
   /** source audio WAV for route-dependent `--audio` (complete-optional / lego-extract-cover-cover-nofsq-repaint-required; text2music never emits it) */
   audioInputPath?: string
   /** timbre conditioning WAV → `--request-option reference_audio=<wav>` (every route, independent of source audio) */
@@ -1977,6 +2066,13 @@ export interface AudioGenerationRequest {
   musicLora?: string
   /** adapter strength multiplier — emitted ONLY when musicLora emitted */
   musicLoraScale?: number | null
+  /** yue2 AR LoRA adapter path (A6 — resolved from the sampling payload's
+   *  arLora by the handler; a stale path toasts + omits). Emitted as
+   *  `--session-option yue2.ar_lora=<path>`; the scale rides the sampling
+   *  payload (arLoraScale, path-gated emission). */
+  arLora?: string | null
+  /** yue2 NAR LoRA adapter path (A6 — same semantics as arLora) */
+  narLora?: string | null
 }
 
 // ---------- ACE-Step music sampling (plans/ace-step-sampling-support.md Phase 1) ----------
@@ -2586,6 +2682,288 @@ export function normalizeAceMusicOverrides(
   }
   // booleans (accept boolean + "true"/"false" strings; 'none' ⇒ null):
   for (const key of ['generateScore', 'packedProjections', 'pipelineOverlap', 'decoderImplicitGemm', 'decoderDirectOutputConv', 'memSaver'] as const) {
+    if (p[key] !== undefined) set(key, normalizeAceStepMemSaver(p[key]))
+  }
+  return deepFreezeAceStep(out)
+}
+
+// ---------- Yue2 music sampling (plans/yue2-support.md Phase 4/5) ----------
+
+/**
+ * Flat-scalar Yue2 sampling payload (plans/yue2-support.md D2) — the yue2
+ * vocabulary barely overlaps the ACE families, so it is its OWN type + key map
+ * + fallback + normalizer (never share the ACE-Step/ACE Music maps: `steps`/
+ * `cfg` reuse the descriptor names but map to DIFFERENT CLI emissions —
+ * `--request-option num_inference_steps=` / `guidance_scale=`).
+ *
+ * `null`/absent = omit ⇒ the CLI/checkpoint default applies (yue2.md fallbacks).
+ * The documentation-only descriptor rows (abc / abc_file / semantic_prefix_file /
+ * nar_noise_file / artifacts_dir / semantic_prefix) are NOT fields here — their
+ * request surface is the top-level AudioGenerationRequest fields (D8/A3/A4) and
+ * they must NEVER enter the key map or the override persistence.
+ */
+export interface Yue2SamplingValues {
+  /** CLI backend token (→ --backend via the replace-in-place override; 'auto' = app detection) */
+  backend?: string | null
+  /** style prompt — REQUIRED by the CLI (→ --request-option style=); the send path blocks when empty */
+  style?: string | null
+  /** chain-of-thought mode (→ --request-option cot=; only off|melody|full survive normalization — 'none'/empty ⇒ null = CLI default 'full') */
+  cot?: string | null
+  /** sampling steps (→ --request-option num_inference_steps=; default 8) */
+  steps?: number | null
+  /** guidance scale (→ --request-option guidance_scale=; default null = route default 1.01/1.0) */
+  cfg?: number | null
+  /** lyrics guidance scale (→ --request-option lyrics_guidance_scale=; default null = single-guidance path) */
+  lyricsGuidanceScale?: number | null
+  /** collect artifacts — controls ONLY --out-dir emission + the onDone probe (D9/A1 — INDEPENDENT of exportSemantic, no force-set) */
+  collectArtifacts?: boolean | null
+  /** early stop (→ --request-option stop_after=; abc/semantic = artifact-only runs, NO .wav; semantic implies exportSemantic=true) */
+  stopAfter?: string | null
+  /** semantic export (→ --request-option export_semantic=; INDEPENDENT — controls ONLY the flag; 'none' sentinel ⇒ null) */
+  exportSemantic?: string | null
+  /** VAE component pick (→ --session-option yue2.vae_gguf=yue2-vae-<f16|f32>.gguf; null = omit ⇒ CLI default f16; D5 — the file must exist in the family dir beside the GGUF) */
+  vaeGguf?: string | null
+  // ---------- ABC sampling knobs (→ --request-option abc_*) ----------
+  /** ABC sampling temperature (default 0.7; ≥ 0 per A7) */
+  abcTemperature?: number | null
+  /** ABC top-p (default 0.9; ∈ (0,1] per A7) */
+  abcTopP?: number | null
+  /** ABC top-k (default 30) */
+  abcTopK?: number | null
+  /** ABC repetition penalty (default 1.005) */
+  abcRepetitionPenalty?: number | null
+  /** ABC penalty window (default 100) */
+  abcPenaltyWindow?: number | null
+  /** ABC min tokens (default 32; max_tokens=0 legal only when min=0) */
+  abcMinTokens?: number | null
+  /** ABC max tokens (default 4096; ≥ abcMinTokens per A7) */
+  abcMaxTokens?: number | null
+  // ---------- semantic sampling knobs (→ --request-option semantic_*) ----------
+  /** semantic temperature (default 1.0; ≥ 0 per A7) */
+  semanticTemperature?: number | null
+  /** semantic top-p (default 0.95; ∈ (0,1] per A7) */
+  semanticTopP?: number | null
+  /** semantic top-k (default 100) */
+  semanticTopK?: number | null
+  /** semantic repetition penalty (default 1.2) */
+  semanticRepetitionPenalty?: number | null
+  /** semantic penalty window (default 50) */
+  semanticPenaltyWindow?: number | null
+  /** semantic min tokens (default 200) */
+  semanticMinTokens?: number | null
+  /** semantic max tokens (default 9000; ≥ semanticMinTokens per A7) */
+  semanticMaxTokens?: number | null
+  /** overall weight type (→ --session-option yue2.weight_type; 'native' is VALID — only 'none'/empty omits) */
+  weightType?: string | null
+  /** DiT weight type (→ --session-option yue2.model_weight_type; native VALID) */
+  modelWeightType?: string | null
+  /** VAE weight type (→ --session-option yue2.vae_weight_type; native VALID) */
+  vaeWeightType?: string | null
+  /** attention impl (→ --session-option yue2.attention=; 'none' sentinel ⇒ null) */
+  attention?: string | null
+  /** perf mode (→ --session-option yue2.perf_mode=; 'none' sentinel ⇒ null) */
+  perfMode?: string | null
+  /** packed projections (→ --session-option yue2.packed_projections=) */
+  packedProjections?: boolean | null
+  /** VRAM mem saver (→ --session-option yue2.mem_saver=) */
+  memSaver?: boolean | null
+  /** NAR prefix cache (→ --session-option yue2.nar_prefix_cache=) */
+  narPrefixCache?: boolean | null
+  /** compact KV cache (→ --session-option yue2.compact_kv=) */
+  compactKv?: boolean | null
+  /** KV cache alignment bytes (→ --session-option yue2.kv_cache_alignment=) */
+  kvCacheAlignment?: number | null
+  /** VAE tile frames (→ --session-option yue2.vae_tile_frames=) */
+  vaeTileFrames?: number | null
+  /** attention tile rows (→ --session-option yue2.attention_tile_rows=) */
+  attentionTileRows?: number | null
+  /** DiT weight context MB (→ --session-option yue2.model_weight_context_mb=) */
+  modelWeightContextMb?: number | null
+  /** VAE weight context MB (→ --session-option yue2.vae_weight_context_mb=) */
+  vaeWeightContextMb?: number | null
+  /** AR prefill graph arena MB (→ --session-option yue2.ar_prefill_graph_arena_mb=) */
+  arPrefillGraphArenaMb?: number | null
+  /** AR decode graph arena MB (→ --session-option yue2.ar_decode_graph_arena_mb=) */
+  arDecodeGraphArenaMb?: number | null
+  /** NAR graph arena MB (→ --session-option yue2.nar_graph_arena_mb=) */
+  narGraphArenaMb?: number | null
+  /** VAE graph arena MB (→ --session-option yue2.vae_graph_arena_mb=) */
+  vaeGraphArenaMb?: number | null
+  /** NAR window frames (→ --session-option yue2.nar_window_frames=; overlap < window per A7) */
+  narWindowFrames?: number | null
+  /** NAR overlap frames (→ --session-option yue2.nar_overlap_frames=) */
+  narOverlapFrames?: number | null
+  /** AR LoRA adapter path (absolute) — handler-resolved; stale path toasts + omits (A6). Rides the sampling payload (dialog picker), emitted as --session-option yue2.ar_lora= */
+  arLora?: string | null
+  /** AR LoRA scale (finite float; default null = CLI 1.0; 0 disables — A6) */
+  arLoraScale?: number | null
+  /** NAR LoRA adapter path (absolute) — stale path toasts + omits (A6) */
+  narLora?: string | null
+  /** NAR LoRA scale (finite float; 0 disables — A6) */
+  narLoraScale?: number | null
+}
+
+/**
+ * sampling.json descriptor key → canonical `Yue2SamplingValues` field name
+ * (the single translation table for the yue2 family — its OWN table, never
+ * shared with the ACE maps: `steps`/`cfg` collide by name but emit different
+ * CLI flags per family).
+ *
+ * EXCLUDED deliberately:
+ * - `abc` / `abc_file` / `semantic_prefix_file` / `nar_noise_file` /
+ *   `artifacts_dir` / `semantic_prefix` — documentation-only descriptor rows;
+ *   their request surface is the top-level AudioGenerationRequest fields
+ *   (D8/A3/A4) and they must NOT be wired twice.
+ * - `mode` / `diffusion_behavior` — reserved config keys.
+ */
+export const YUE2_SAMPLING_KEY_MAP: Record<string, keyof Yue2SamplingValues> = {
+  backend: 'backend',
+  style: 'style',
+  cot: 'cot',
+  steps: 'steps',
+  cfg: 'cfg',
+  lyrics_guidance_scale: 'lyricsGuidanceScale',
+  collect_artifacts: 'collectArtifacts',
+  stop_after: 'stopAfter',
+  export_semantic: 'exportSemantic',
+  vae_gguf: 'vaeGguf',
+  abc_temperature: 'abcTemperature',
+  abc_top_p: 'abcTopP',
+  abc_top_k: 'abcTopK',
+  abc_repetition_penalty: 'abcRepetitionPenalty',
+  abc_penalty_window: 'abcPenaltyWindow',
+  abc_min_tokens: 'abcMinTokens',
+  abc_max_tokens: 'abcMaxTokens',
+  semantic_temperature: 'semanticTemperature',
+  semantic_top_p: 'semanticTopP',
+  semantic_top_k: 'semanticTopK',
+  semantic_repetition_penalty: 'semanticRepetitionPenalty',
+  semantic_penalty_window: 'semanticPenaltyWindow',
+  semantic_min_tokens: 'semanticMinTokens',
+  semantic_max_tokens: 'semanticMaxTokens',
+  weight_type: 'weightType',
+  model_weight_type: 'modelWeightType',
+  vae_weight_type: 'vaeWeightType',
+  attention: 'attention',
+  perf_mode: 'perfMode',
+  packed_projections: 'packedProjections',
+  mem_saver: 'memSaver',
+  nar_prefix_cache: 'narPrefixCache',
+  compact_kv: 'compactKv',
+  kv_cache_alignment: 'kvCacheAlignment',
+  vae_tile_frames: 'vaeTileFrames',
+  attention_tile_rows: 'attentionTileRows',
+  model_weight_context_mb: 'modelWeightContextMb',
+  vae_weight_context_mb: 'vaeWeightContextMb',
+  ar_prefill_graph_arena_mb: 'arPrefillGraphArenaMb',
+  ar_decode_graph_arena_mb: 'arDecodeGraphArenaMb',
+  nar_graph_arena_mb: 'narGraphArenaMb',
+  vae_graph_arena_mb: 'vaeGraphArenaMb',
+  nar_window_frames: 'narWindowFrames',
+  nar_overlap_frames: 'narOverlapFrames',
+  ar_lora: 'arLora',
+  ar_lora_scale: 'arLoraScale',
+  nar_lora: 'narLora',
+  nar_lora_scale: 'narLoraScale'
+}
+
+/**
+ * All-null Yue2 fallback ("auto = let the CLI decide") — the completion base
+ * for the effectiveYue2Sampling() merge chain. Non-null descriptor defaults
+ * (steps 8, abc_* / semantic_* defaults, …) surface in the DIALOG from
+ * sampling.json, not from this fallback (same rule as the ACE fallbacks).
+ */
+export const YUE2_FALLBACK: Yue2SamplingValues = {
+  backend: null,
+  style: null,
+  cot: null,
+  steps: null,
+  cfg: null,
+  lyricsGuidanceScale: null,
+  collectArtifacts: null,
+  stopAfter: null,
+  exportSemantic: null,
+  vaeGguf: null,
+  abcTemperature: null,
+  abcTopP: null,
+  abcTopK: null,
+  abcRepetitionPenalty: null,
+  abcPenaltyWindow: null,
+  abcMinTokens: null,
+  abcMaxTokens: null,
+  semanticTemperature: null,
+  semanticTopP: null,
+  semanticTopK: null,
+  semanticRepetitionPenalty: null,
+  semanticPenaltyWindow: null,
+  semanticMinTokens: null,
+  semanticMaxTokens: null,
+  weightType: null,
+  modelWeightType: null,
+  vaeWeightType: null,
+  attention: null,
+  perfMode: null,
+  packedProjections: null,
+  memSaver: null,
+  narPrefixCache: null,
+  compactKv: null,
+  kvCacheAlignment: null,
+  vaeTileFrames: null,
+  attentionTileRows: null,
+  modelWeightContextMb: null,
+  vaeWeightContextMb: null,
+  arPrefillGraphArenaMb: null,
+  arDecodeGraphArenaMb: null,
+  narGraphArenaMb: null,
+  vaeGraphArenaMb: null,
+  narWindowFrames: null,
+  narOverlapFrames: null,
+  arLora: null,
+  arLoraScale: null,
+  narLora: null,
+  narLoraScale: null
+}
+
+/**
+ * Normalize a raw Yue2 sampling payload (mirror of normalizeAceMusicOverrides):
+ * valid values stored as-is, 'none'/empty/invalid → null, absent keys keep the
+ * previous value so partial patches merge. Returns a FRESH PLAIN frozen object
+ * (structured-clone safe).
+ *
+ * `native` is a VALID weight type for yue2 (ACE Music precedent) — no
+ * stripping. `cot` normalizes to null on the 'none' sentinel too (the CLI
+ * default 'full' applies when omitted; only off|melody|full survive).
+ * The range/integer checks (A7) live in the handler validation, not here.
+ */
+export function normalizeYue2Overrides(
+  patch: Partial<Yue2SamplingValues> | null | undefined,
+  prev?: Yue2SamplingValues | null
+): Yue2SamplingValues {
+  // JSON round-trip FIRST so any reactive Proxy is replaced with plain data
+  // before the spread copies it (DataCloneError guard).
+  const base = JSON.parse(JSON.stringify(prev ?? {})) as Yue2SamplingValues
+  const out: Yue2SamplingValues = { ...base }
+  const p = JSON.parse(JSON.stringify(patch ?? {})) as Partial<Yue2SamplingValues>
+  const set = <K extends keyof Yue2SamplingValues>(key: K, v: Yue2SamplingValues[K] | null): void => {
+    ;(out as Record<string, unknown>)[key] = v
+  }
+  // strings ('none'/empty ⇒ null — inherit/unset semantics): backend, style,
+  // cot (the 'none' sentinel folds in the same way — only off|melody|full
+  // survive), stopAfter, exportSemantic, vaeGguf, the three weight types
+  // (native is VALID — no stripping), attention, perfMode, and the two LoRA
+  // adapter paths (absolute paths; trim-only).
+  for (const key of ['backend', 'style', 'cot', 'stopAfter', 'exportSemantic', 'vaeGguf', 'weightType', 'modelWeightType', 'vaeWeightType', 'attention', 'perfMode', 'arLora', 'narLora'] as const) {
+    if (p[key] !== undefined) {
+      const s = normalizeAceStepStr(p[key])
+      set(key, s && s !== 'none' ? s : null)
+    }
+  }
+  // numbers (any finite; the A7 range checks live in the handler):
+  for (const key of ['steps', 'cfg', 'lyricsGuidanceScale', 'abcTemperature', 'abcTopP', 'abcTopK', 'abcRepetitionPenalty', 'abcPenaltyWindow', 'abcMinTokens', 'abcMaxTokens', 'semanticTemperature', 'semanticTopP', 'semanticTopK', 'semanticRepetitionPenalty', 'semanticPenaltyWindow', 'semanticMinTokens', 'semanticMaxTokens', 'kvCacheAlignment', 'vaeTileFrames', 'attentionTileRows', 'modelWeightContextMb', 'vaeWeightContextMb', 'arPrefillGraphArenaMb', 'arDecodeGraphArenaMb', 'narGraphArenaMb', 'vaeGraphArenaMb', 'narWindowFrames', 'narOverlapFrames', 'arLoraScale', 'narLoraScale'] as const) {
+    if (p[key] !== undefined) set(key, normalizeAceStepNum(p[key]))
+  }
+  // booleans (accept boolean + "true"/"false" strings; 'none' ⇒ null):
+  for (const key of ['collectArtifacts', 'packedProjections', 'memSaver', 'narPrefixCache', 'compactKv'] as const) {
     if (p[key] !== undefined) set(key, normalizeAceStepMemSaver(p[key]))
   }
   return deepFreezeAceStep(out)

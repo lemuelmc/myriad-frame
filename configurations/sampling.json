@@ -1404,6 +1404,134 @@
         {"name": "true", "label": "True"}
       ]},
       "exec_plan": {"show": true, "default": null}
+    },
+    "yue2": {
+      "mode": "music_gen",
+      "diffusion_behavior": "standalone",
+      "backend": {"show": true, "default": "auto", "choices": [
+        {"name": "auto", "label": "Auto"},
+        {"name": "best", "label": "Best"},
+        {"name": "cpu", "label": "CPU"},
+        {"name": "cuda", "label": "CUDA"},
+        {"name": "vulkan", "label": "Vulkan"},
+        {"name": "metal", "label": "Metal"}
+      ]},
+      "style": {"show": false, "required": true, "default": null},
+      "cot": {"show": true, "default": null, "choices": [
+        {"name": "none", "label": "None (CLI default: full)"},
+        {"name": "off", "label": "Off"},
+        {"name": "melody", "label": "Melody"},
+        {"name": "full", "label": "Full"}
+      ]},
+      "steps": {"show": true, "default": 8},
+      "cfg": {"show": true, "default": null},
+      "lyrics_guidance_scale": {"show": true, "default": null},
+      "collect_artifacts": {"show": true, "default": false},
+      "stop_after": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None (Audio)"},
+        {"name": "abc", "label": "ABC (artifact-only)"},
+        {"name": "semantic", "label": "Semantic (artifact-only)"},
+        {"name": "audio", "label": "Audio"}
+      ]},
+      "export_semantic": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "vae_gguf": {"show": true, "default": null, "choices": [
+        {"name": "none", "label": "None (CLI default: f16)"},
+        {"name": "f16", "label": "F16"},
+        {"name": "f32", "label": "F32"}
+      ]},
+      "abc_temperature": {"show": true, "default": 0.7},
+      "abc_top_p": {"show": true, "default": 0.9},
+      "abc_top_k": {"show": true, "default": 30},
+      "abc_repetition_penalty": {"show": true, "default": 1.005},
+      "abc_penalty_window": {"show": true, "default": 100},
+      "abc_min_tokens": {"show": true, "default": 32},
+      "abc_max_tokens": {"show": true, "default": 4096},
+      "semantic_temperature": {"show": true, "default": 1.0},
+      "semantic_top_p": {"show": true, "default": 0.95},
+      "semantic_top_k": {"show": true, "default": 100},
+      "semantic_repetition_penalty": {"show": true, "default": 1.2},
+      "semantic_penalty_window": {"show": true, "default": 50},
+      "semantic_min_tokens": {"show": true, "default": 200},
+      "semantic_max_tokens": {"show": true, "default": 9000},
+      "ar_lora_scale": {"show": true, "default": null},
+      "nar_lora_scale": {"show": true, "default": null},
+      "weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"},
+        {"name": "q4_0", "label": "Q4_0"},
+        {"name": "q4_k", "label": "Q4_K"}
+      ]},
+      "model_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"},
+        {"name": "q4_0", "label": "Q4_0"},
+        {"name": "q4_k", "label": "Q4_K"}
+      ]},
+      "vae_weight_type": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "native", "label": "Native"},
+        {"name": "f32", "label": "F32"},
+        {"name": "f16", "label": "F16"},
+        {"name": "bf16", "label": "BF16"},
+        {"name": "q8_0", "label": "Q8_0"},
+        {"name": "q4_0", "label": "Q4_0"},
+        {"name": "q4_k", "label": "Q4_K"}
+      ]},
+      "attention": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "auto", "label": "Auto"},
+        {"name": "flash", "label": "Flash"},
+        {"name": "eager", "label": "Eager"}
+      ]},
+      "perf_mode": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "off", "label": "Off"},
+        {"name": "cuda_perf", "label": "CUDA"},
+        {"name": "sycl_perf", "label": "SYCL"}
+      ]},
+      "packed_projections": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "mem_saver": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "nar_prefix_cache": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "compact_kv": {"show": true, "default": "none", "choices": [
+        {"name": "none", "label": "None"},
+        {"name": "false", "label": "False"},
+        {"name": "true", "label": "True"}
+      ]},
+      "kv_cache_alignment": {"show": true, "default": null},
+      "vae_tile_frames": {"show": true, "default": null},
+      "attention_tile_rows": {"show": true, "default": null},
+      "model_weight_context_mb": {"show": true, "default": null},
+      "vae_weight_context_mb": {"show": true, "default": null},
+      "ar_prefill_graph_arena_mb": {"show": true, "default": null},
+      "ar_decode_graph_arena_mb": {"show": true, "default": null},
+      "nar_graph_arena_mb": {"show": true, "default": null},
+      "vae_graph_arena_mb": {"show": true, "default": null},
+      "nar_window_frames": {"show": true, "default": null},
+      "nar_overlap_frames": {"show": true, "default": null}
     }
   }
 }

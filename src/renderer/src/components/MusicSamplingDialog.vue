@@ -13,11 +13,14 @@ import {
   ACE_STEP_ROUTE_ELIGIBILITY,
   ACE_STEP_SAMPLING_KEY_MAP,
   SEED_MAX,
+  YUE2_FALLBACK,
+  YUE2_SAMPLING_KEY_MAP,
   isValidSeed,
   normalizeAceMusicOverrides,
-  normalizeAceStepOverrides
+  normalizeAceStepOverrides,
+  normalizeYue2Overrides
 } from '@shared/types'
-import type { AceMusicSamplingValues, AceStepSamplingValues } from '@shared/types'
+import type { AceMusicSamplingValues, AceStepSamplingValues, Yue2SamplingValues } from '@shared/types'
 import { useAppStore } from '../stores/app'
 import { useSessionsStore } from '../stores/sessions'
 import { toast } from '../toast'
@@ -33,15 +36,17 @@ import { toast } from '../toast'
  * DIRECTLY to musicDuration / musicSeed and are never folded into the
  * snapshot (D1/D7).
  */
-const props = defineProps<{ sessionName: string; family?: 'ace_music' | 'ace_step_1_5' }>()
+const props = defineProps<{ sessionName: string; family?: 'ace_music' | 'ace_step_1_5' | 'yue2' }>()
 const emit = defineEmits<{
-  save: [snapshot: AceStepSamplingValues | AceMusicSamplingValues | null]
+  save: [snapshot: AceStepSamplingValues | AceMusicSamplingValues | Yue2SamplingValues | null]
   /** direct-writes for the composer-owned fields (D1/D7 single storage) */
   seed: [seed: number | null]
   duration: [duration: number | null]
   /** music-local LoRA pick (D6 — musicLora.path + musicLoraScale single storage;
    *  SUPPRESSED for ace_music — D4) */
   lora: [pick: { path: string; scale: number | null }]
+  /** yue2 top-level request fields (moved from composer) */
+  yue2Fields: [fields: { semanticPrefixText: string; semanticPrefixFilePath: string; narNoiseFilePath: string; artifactsDir: string }]
   close: []
 }>()
 
@@ -55,10 +60,13 @@ const sessionsStore = useSessionsStore()
 const FAMILY = 'ace_step_1_5'
 const FAMILY_ALT = 'ace_step1_5'
 
-/** Family discriminator: the prop wins; without it, the session's persisted
+/** Family discriminators: the prop wins; without it, the session's persisted
  *  family decides (the composer sets inputs.family on model selection). */
 const isAceMusic = computed(
   () => props.family === 'ace_music' || (props.family == null && sessionsStore.active?.inputs?.family === 'ace_music')
+)
+const isYue2 = computed(
+  () => props.family === 'yue2' || (props.family == null && sessionsStore.active?.inputs?.family === 'yue2')
 )
 
 /** Descriptor entries for the active family (untyped JSON passthrough). Falls
@@ -67,6 +75,7 @@ const isAceMusic = computed(
  *  (sampling.json descriptor key vs hub model_families name). */
 const entry = computed<Record<string, Record<string, any>> | null>(() => {
   const cfg = appStore.configs?.sampling as unknown as Record<string, Record<string, any>> | undefined
+  if (isYue2.value) return cfg?.['yue2'] ?? null
   if (isAceMusic.value) return cfg?.['ace_music'] ?? null
   return cfg?.[FAMILY] ?? cfg?.[FAMILY_ALT] ?? null
 })
@@ -104,7 +113,7 @@ function routeFor(task: string | null | undefined): string {
 // One draft holds EITHER shape; onMounted seeds it from the family's own key
 // map + fallback + persisted snapshot, and save() branches on isAceMusic, so
 // only the matching half of the fields is ever read/written.
-const draft = reactive<AceStepSamplingValues & AceMusicSamplingValues>({ ...ACE_STEP_FALLBACK })
+const draft = reactive<AceStepSamplingValues & AceMusicSamplingValues & Yue2SamplingValues>({ ...ACE_STEP_FALLBACK })
 const showAdvanced = ref(false)
 
 // Seed row — LIVE-synced with the composer's seed controls (both views share
@@ -215,7 +224,9 @@ const durationInput = ref<number | null>(null)
 // Family-aware visibility: always visible for ace_music (an ACE Music snapshot
 // has no `task`, so the route gate would silently vanish the row); route-gated
 // for ACE-Step (text2music only — D7).
-const durationVisible = computed(() => (isAceMusic.value ? true : routeFor(draft.task) === 'text2music'))
+// Yue2 has NO duration CLI flag — the row hides for that family (C1b /
+// Phase 6 "no duration control").
+const durationVisible = computed(() => (isYue2.value ? false : isAceMusic.value ? true : routeFor(draft.task) === 'text2music'))
 /** Emit the current duration toward the composer (shared storage write),
  *  recording it in the echo guard so the composer's watcher skips its own
  *  write-back. Invalid intermediate values are ignored (Save's clamp stays
@@ -271,6 +282,61 @@ async function pickLoraDir(): Promise<void> {
 function clearLora(): void {
   loraPath.value = ''
 }
+// Yue2 AR/NAR LoRA adapters — SNAPSHOT fields (arLora / narLora ride the
+// Yue2SamplingValues snapshot via YUE2_SAMPLING_KEY_MAP), NOT the ACE-Step
+// musicLora direct-write path.
+async function pickArLoraFile(): Promise<void> {
+  const picked = await window.api.pickMedia([
+    { name: 'Safetensors adapters', extensions: ['safetensors'] }
+  ])
+  if (picked.length) draft.arLora = picked[0]
+}
+async function pickNarLoraFile(): Promise<void> {
+  const picked = await window.api.pickMedia([
+    { name: 'Safetensors adapters', extensions: ['safetensors'] }
+  ])
+  if (picked.length) draft.narLora = picked[0]
+}
+
+// ---------- yue2 top-level request fields (moved from composer) ----------
+const semanticPrefixText = ref('')
+const semanticPrefixFilePath = ref('')
+const narNoiseFilePath = ref('')
+const artifactsDir = ref('')
+
+function mediaBaseName(p: string): string {
+  return p.split(/[\\/]/).pop() ?? p
+}
+
+async function pickSemanticPrefixFile(): Promise<void> {
+  const picked = await window.api.pickMedia([{ name: 'JSON', extensions: ['json'] }])
+  if (picked.length) {
+    semanticPrefixFilePath.value = picked[0]
+    semanticPrefixText.value = ''
+  }
+}
+function clearSemanticPrefixFile(): void {
+  semanticPrefixFilePath.value = ''
+}
+function onSemanticPrefixTextInput(): void {
+  semanticPrefixFilePath.value = ''
+}
+
+async function pickNarNoiseFile(): Promise<void> {
+  const picked = await window.api.pickMedia([{ name: 'Binary', extensions: ['bin'] }])
+  if (picked.length) narNoiseFilePath.value = picked[0]
+}
+function clearNarNoiseFile(): void {
+  narNoiseFilePath.value = ''
+}
+
+async function pickArtifactsDir(): Promise<void> {
+  const picked = await window.api.pickDirectory()
+  if (picked) artifactsDir.value = picked
+}
+function clearArtifactsDir(): void {
+  artifactsDir.value = ''
+}
 
 // ---------- save ----------
 function save(): void {
@@ -284,6 +350,25 @@ function save(): void {
   // (single-storage, D6 — never inside the snapshot either). The seed is
   // already live-synced (emitSeed mirrors every valid edit); Save re-emits
   // the CLAMPED value so out-of-range input is normalized on the way out.
+  if (isYue2.value) {
+    // Yue2: no routes, no duration CLI flag (C1b), and the AR/NAR LoRA
+    // adapters ride the SNAPSHOT (arLora / narLora) — NOT the ACE-Step
+    // musicLora direct-write. Seed stays a direct-write (shared storage).
+    const snapshot: Yue2SamplingValues = { ...draft }
+    const normalized = normalizeYue2Overrides(snapshot, YUE2_FALLBACK)
+    if (seedMode.value === 'fixed' && isValidSeed(seedInput.value)) {
+      emitSeed(Math.min(Math.floor(seedInput.value as number), SEED_MAX))
+    }
+    emit('save', normalized)
+    // Emit the yue2 top-level request fields (moved from composer)
+    emit('yue2Fields', {
+      semanticPrefixText: semanticPrefixText.value.trim(),
+      semanticPrefixFilePath: semanticPrefixFilePath.value.trim(),
+      narNoiseFilePath: narNoiseFilePath.value.trim(),
+      artifactsDir: artifactsDir.value.trim()
+    })
+    return
+  }
   if (isAceMusic.value) {
     // ACE Music: no routes, no task field, no LoRA (D4). exec_plan free text
     // is JSON-validated CLIENT-SIDE here (main-side Phase 4 re-validates), so
@@ -349,16 +434,22 @@ onMounted(async () => {
   const e = entry.value
   if (!e) return
   const ace = isAceMusic.value
+  const yue2 = isYue2.value
   // Seed the draft from the merged descriptor defaults (sampling.json) ⊕ the
   // saved snapshot — the re-grounding pattern: an app update that changes the
   // defaults is picked up on the next Save. Each family reads its OWN snapshot
-  // slot (musicAceMusicSampling vs musicSampling) through its own key map.
-  const saved = ace
-    ? sessionsStore.active?.inputs?.musicAceMusicSampling
-    : sessionsStore.active?.inputs?.musicSampling
-  const keyMap = ace
-    ? (ACE_MUSIC_SAMPLING_KEY_MAP as unknown as Record<string, string>)
-    : (ACE_STEP_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+  // slot (musicYue2Sampling / musicAceMusicSampling / musicSampling) through
+  // its own key map.
+  const saved = yue2
+    ? sessionsStore.active?.inputs?.musicYue2Sampling
+    : ace
+      ? sessionsStore.active?.inputs?.musicAceMusicSampling
+      : sessionsStore.active?.inputs?.musicSampling
+  const keyMap = yue2
+    ? (YUE2_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+    : ace
+      ? (ACE_MUSIC_SAMPLING_KEY_MAP as unknown as Record<string, string>)
+      : (ACE_STEP_SAMPLING_KEY_MAP as unknown as Record<string, string>)
   for (const [jsonKey, field] of Object.entries(keyMap)) {
     const desc = e[jsonKey] as { default?: unknown } | undefined
     if (!desc || !('default' in desc)) continue
@@ -373,7 +464,14 @@ onMounted(async () => {
       if (!(f in ACE_MUSIC_SAMPLING_KEY_MAP)) delete (draft as Record<string, unknown>)[f]
     }
   }
-  if (!ace && !draft.task) draft.task = 'text_to_music'
+  if (yue2) {
+    // Yue2 arm: clear BOTH other families' fields so a cross-family reopen
+    // never carries stale values into the snapshot (same Risk #6 rationale).
+    for (const f of [...Object.values(ACE_STEP_SAMPLING_KEY_MAP), ...Object.values(ACE_MUSIC_SAMPLING_KEY_MAP)]) {
+      if (!(f in YUE2_SAMPLING_KEY_MAP)) delete (draft as Record<string, unknown>)[f]
+    }
+  }
+  if (!ace && !yue2 && !draft.task) draft.task = 'text_to_music'
   // Seed row: live-synced with the composer's seed controls (single shared
   // storage — session.inputs.musicSeed).
   syncSeed()
@@ -381,9 +479,18 @@ onMounted(async () => {
   // musicDuration.
   const storedDur = sessionsStore.active?.inputs?.musicDuration
   durationInput.value = typeof storedDur === 'number' && storedDur > 0 ? storedDur : null
-  // LoRA row: the music-local adapter pick (D6 — ACE-Step only).
-  loraPath.value = ace ? '' : sessionsStore.active?.inputs?.musicLora?.path ?? ''
-  loraScale.value = ace ? null : typeof sessionsStore.active?.inputs?.musicLoraScale === 'number' ? sessionsStore.active!.inputs!.musicLoraScale as number : null
+  // LoRA row: the music-local adapter pick (D6 — ACE-Step only; Yue2 LoRA
+  // adapters ride the snapshot instead, seeded by the key-map loop above).
+  loraPath.value = ace || yue2 ? '' : sessionsStore.active?.inputs?.musicLora?.path ?? ''
+  loraScale.value = ace || yue2 ? null : typeof sessionsStore.active?.inputs?.musicLoraScale === 'number' ? sessionsStore.active!.inputs!.musicLoraScale as number : null
+  // Yue2 top-level request fields (moved from composer): seed from session inputs.
+  if (yue2) {
+    const inp = sessionsStore.active?.inputs
+    semanticPrefixText.value = inp?.semanticPrefixText ?? ''
+    semanticPrefixFilePath.value = inp?.semanticPrefixFilePath ?? ''
+    narNoiseFilePath.value = inp?.narNoiseFilePath ?? ''
+    artifactsDir.value = inp?.artifactsDir ?? ''
+  }
 })
 
 onBeforeUnmount(() => {
@@ -401,11 +508,12 @@ onBeforeUnmount(() => {
       </header>
 
       <div class="dialog-body">
-        <p class="faint">{{ isAceMusic ? 'ACE Music sampling for this session — Reset to clear.' : 'ACE-Step sampling for this session — Reset to clear. Route-conditional rows appear per the selected route.' }}</p>
+        <p class="faint">{{ isYue2 ? 'Yue2 sampling for this session — Reset to clear.' : isAceMusic ? 'ACE Music sampling for this session — Reset to clear.' : 'ACE-Step sampling for this session — Reset to clear. Route-conditional rows appear per the selected route.' }}</p>
 
-        <!-- Route selector (audio_task choices) — ACE-Step ONLY; drives every
-             conditional row via ACE_STEP_ROUTE_ELIGIBILITY. -->
-        <label v-if="!isAceMusic && showOr('audio_task', true)" class="kv-row">
+        <!-- Route selector (audio_task choices) — ACE-Step ONLY (yue2 has no
+             routes — C1b); drives every conditional row via
+             ACE_STEP_ROUTE_ELIGIBILITY. -->
+        <label v-if="!isAceMusic && !isYue2 && showOr('audio_task', true)" class="kv-row">
           <span>Route</span>
           <select v-model="draft.task">
             <option v-for="c in taskChoices" :key="c.name" :value="c.name">{{ c.label }}</option>
@@ -438,8 +546,160 @@ onBeforeUnmount(() => {
           </label>
         </template>
 
+        <!-- ===== Yue2 rows (C1b / Phase 6) — no Route, no Duration. Rows are
+             descriptor-gated off the sampling.json yue2 entry. ===== -->
+        <template v-if="isYue2">
+          <label v-if="show('backend') || !entry" class="kv-row">
+            <span>Backend</span>
+            <select v-model="draft.backend">
+              <option v-for="c in choices('backend')" :key="c.name" :value="c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="show('backend')" class="faint">Auto = the app detects the best backend from this machine; Best = let audio.cpp auto-select.</p>
+          <label v-if="show('cot')" class="kv-row">
+            <span>CoT mode</span>
+            <select v-model="draft.cot">
+              <option v-for="c in choices('cot')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="show('cot')" class="faint">Melody / Full enable the ABC score inputs in the composer; semantic export is forced on for stop_after=semantic.</p>
+          <label v-if="show('steps') || !entry" class="kv-row">
+            <span>Steps</span>
+            <input v-model.number="draft.steps" type="number" min="1" placeholder="(8)" />
+          </label>
+          <label v-if="show('cfg')" class="kv-row">
+            <span>CFG scale</span>
+            <input v-model.number="draft.cfg" type="number" step="0.1" min="0" placeholder="(CLI default)" />
+          </label>
+          <label v-if="show('lyrics_guidance_scale')" class="kv-row">
+            <span>Lyrics guidance</span>
+            <input v-model.number="draft.lyricsGuidanceScale" type="number" step="0.1" min="0" placeholder="(CLI default)" />
+          </label>
+          <label v-if="show('collect_artifacts')" class="kv-row">
+            <span>Collect artifacts</span>
+            <select v-model="draft.collectArtifacts">
+              <option :value="null">(unset)</option>
+              <option :value="false">False</option>
+              <option :value="true">True</option>
+            </select>
+          </label>
+          <p v-if="show('collect_artifacts')" class="faint">Collects semantic.json / score.abc alongside the audio. Exporting semantic.json additionally requires Export semantic = True.</p>
+          <label v-if="show('stop_after')" class="kv-row">
+            <span>Stop after</span>
+            <select v-model="draft.stopAfter">
+              <option v-for="c in choices('stop_after')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="show('stop_after')" class="faint">ABC / Semantic are artifact-only runs (no .wav produced) and require CoT = Melody or Full. Semantic export is forced on.</p>
+          <label v-if="show('export_semantic')" class="kv-row">
+            <span>Export semantic</span>
+            <select v-model="draft.exportSemantic">
+              <option v-for="c in choices('export_semantic')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <label v-if="show('vae_gguf')" class="kv-row">
+            <span>VAE precision</span>
+            <select v-model="draft.vaeGguf">
+              <option v-for="c in choices('vae_gguf')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+            </select>
+          </label>
+          <p v-if="show('vae_gguf')" class="faint">F32 requires the f32 VAE companion download (f16 is the CLI default).</p>
+
+          <!-- ABC LM sampling group -->
+          <label v-if="show('abc_temperature')" class="kv-row">
+            <span>ABC temperature</span>
+            <input v-model.number="draft.abcTemperature" type="number" step="0.05" min="0" placeholder="(0.7)" />
+          </label>
+          <label v-if="show('abc_top_p')" class="kv-row">
+            <span>ABC top-p</span>
+            <input v-model.number="draft.abcTopP" type="number" step="0.05" min="0" max="1" placeholder="(0.9)" />
+          </label>
+          <label v-if="show('abc_top_k')" class="kv-row">
+            <span>ABC top-k</span>
+            <input v-model.number="draft.abcTopK" type="number" step="1" min="0" placeholder="(30)" />
+          </label>
+          <label v-if="show('abc_repetition_penalty')" class="kv-row">
+            <span>ABC repetition penalty</span>
+            <input v-model.number="draft.abcRepetitionPenalty" type="number" step="0.05" min="0" placeholder="(1.005)" />
+          </label>
+          <label v-if="show('abc_penalty_window')" class="kv-row">
+            <span>ABC penalty window</span>
+            <input v-model.number="draft.abcPenaltyWindow" type="number" step="1" min="0" placeholder="(100)" />
+          </label>
+          <label v-if="show('abc_min_tokens')" class="kv-row">
+            <span>ABC min tokens</span>
+            <input v-model.number="draft.abcMinTokens" type="number" step="1" min="0" placeholder="(32)" />
+          </label>
+          <label v-if="show('abc_max_tokens')" class="kv-row">
+            <span>ABC max tokens</span>
+            <input v-model.number="draft.abcMaxTokens" type="number" step="1" min="0" placeholder="(4096)" />
+          </label>
+          <p v-if="show('abc_max_tokens')" class="faint">Max tokens must be ≥ min tokens.</p>
+
+          <!-- Semantic LM sampling group -->
+          <label v-if="show('semantic_temperature')" class="kv-row">
+            <span>Semantic temperature</span>
+            <input v-model.number="draft.semanticTemperature" type="number" step="0.05" min="0" placeholder="(1.0)" />
+          </label>
+          <label v-if="show('semantic_top_p')" class="kv-row">
+            <span>Semantic top-p</span>
+            <input v-model.number="draft.semanticTopP" type="number" step="0.05" min="0" max="1" placeholder="(0.95)" />
+          </label>
+          <label v-if="show('semantic_top_k')" class="kv-row">
+            <span>Semantic top-k</span>
+            <input v-model.number="draft.semanticTopK" type="number" step="1" min="0" placeholder="(100)" />
+          </label>
+          <label v-if="show('semantic_repetition_penalty')" class="kv-row">
+            <span>Semantic repetition penalty</span>
+            <input v-model.number="draft.semanticRepetitionPenalty" type="number" step="0.05" min="0" placeholder="(1.2)" />
+          </label>
+          <label v-if="show('semantic_penalty_window')" class="kv-row">
+            <span>Semantic penalty window</span>
+            <input v-model.number="draft.semanticPenaltyWindow" type="number" step="1" min="0" placeholder="(50)" />
+          </label>
+          <label v-if="show('semantic_min_tokens')" class="kv-row">
+            <span>Semantic min tokens</span>
+            <input v-model.number="draft.semanticMinTokens" type="number" step="1" min="0" placeholder="(200)" />
+          </label>
+          <label v-if="show('semantic_max_tokens')" class="kv-row">
+            <span>Semantic max tokens</span>
+            <input v-model.number="draft.semanticMaxTokens" type="number" step="1" min="0" placeholder="(9000)" />
+          </label>
+          <p v-if="show('semantic_max_tokens')" class="faint">Max tokens must be ≥ min tokens.</p>
+
+          <!-- Yue2 top-level request fields (moved from composer) -->
+          <label class="kv-row">
+            <span>Semantic prefix (JSON)</span>
+            <textarea v-model="semanticPrefixText" rows="2" placeholder='JSON array of ints 0–32767 (optional)'></textarea>
+          </label>
+          <div class="kv-row">
+            <span>semantic_prefix_file</span>
+            <div class="file-picker-row">
+              <span v-if="semanticPrefixFilePath" class="chip-label mono" :title="semanticPrefixFilePath">{{ mediaBaseName(semanticPrefixFilePath) }}</span>
+              <button v-if="semanticPrefixFilePath" class="icon" title="Clear" @click="clearSemanticPrefixFile()">×</button>
+              <button v-else class="icon" title="Pick .json" @click="pickSemanticPrefixFile()">…</button>
+            </div>
+          </div>
+          <div class="kv-row">
+            <span>nar_noise_file</span>
+            <div class="file-picker-row">
+              <span v-if="narNoiseFilePath" class="chip-label mono" :title="narNoiseFilePath">{{ mediaBaseName(narNoiseFilePath) }}</span>
+              <button v-if="narNoiseFilePath" class="icon" title="Clear" @click="clearNarNoiseFile()">×</button>
+              <button v-else class="icon" title="Pick .bin" @click="pickNarNoiseFile()">…</button>
+            </div>
+          </div>
+          <div class="kv-row">
+            <span>artifacts_dir</span>
+            <div class="file-picker-row">
+              <span v-if="artifactsDir" class="chip-label mono" :title="artifactsDir">{{ artifactsDir }}</span>
+              <button v-if="artifactsDir" class="icon" title="Clear" @click="clearArtifactsDir()">×</button>
+              <button v-else class="icon" title="Pick directory" @click="pickArtifactsDir()">…</button>
+            </div>
+          </div>
+        </template>
+
         <!-- ===== Common (all routes) — ACE-Step only ===== -->
-        <template v-if="!isAceMusic">
+        <template v-if="!isAceMusic && !isYue2">
         <label v-if="rowVisible('backend', 'backend') || !entry" class="kv-row">
           <span>Backend</span>
           <select v-model="draft.backend">
@@ -510,7 +770,7 @@ onBeforeUnmount(() => {
 
         <!-- ===== Metadata (ACE-Step: text2music / complete). For ace_music the
              trio's descriptor entries are show:false, so the gating hides them. -->
-        <template v-if="!isAceMusic">
+        <template v-if="!isAceMusic && !isYue2">
         <label v-if="rowVisible('audio_bpm', 'bpm') || !entry" class="kv-row">
           <span>BPM</span>
           <input v-model.number="draft.bpm" type="number" min="1" max="400" step="1" placeholder="(auto)" />
@@ -688,8 +948,143 @@ onBeforeUnmount(() => {
             <p v-if="show('exec_plan')" class="faint">Advanced execution-plan JSON — validated on Save and emitted verbatim.</p>
           </template>
 
+          <!-- ===== Yue2 advanced rows (weight types, perf, LoRA) ===== -->
+          <template v-if="isYue2">
+            <label v-if="show('weight_type')" class="kv-row">
+              <span>Weight type</span>
+              <select v-model="draft.weightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('model_weight_type')" class="kv-row">
+              <span>Model weight type</span>
+              <select v-model="draft.modelWeightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('model_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('vae_weight_type')" class="kv-row">
+              <span>VAE weight type</span>
+              <select v-model="draft.vaeWeightType">
+                <option value="">(none)</option>
+                <option v-for="c in choices('vae_weight_type')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('attention')" class="kv-row">
+              <span>Attention</span>
+              <select v-model="draft.attention">
+                <option value="">(none)</option>
+                <option v-for="c in choices('attention')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('perf_mode')" class="kv-row">
+              <span>Perf mode</span>
+              <select v-model="draft.perfMode">
+                <option value="">(none)</option>
+                <option v-for="c in choices('perf_mode')" :key="c.name" :value="c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('packed_projections')" class="kv-row">
+              <span>Packed projections</span>
+              <select v-model="draft.packedProjections">
+                <option value="">(none)</option>
+                <option v-for="c in choices('packed_projections')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('mem_saver')" class="kv-row">
+              <span>Mem saver</span>
+              <select v-model="draft.memSaver">
+                <option value="">(none)</option>
+                <option v-for="c in choices('mem_saver')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('nar_prefix_cache')" class="kv-row">
+              <span>NAR prefix cache</span>
+              <select v-model="draft.narPrefixCache">
+                <option value="">(none)</option>
+                <option v-for="c in choices('nar_prefix_cache')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('compact_kv')" class="kv-row">
+              <span>Compact KV</span>
+              <select v-model="draft.compactKv">
+                <option value="">(none)</option>
+                <option v-for="c in choices('compact_kv')" :key="c.name" :value="c.name === 'none' ? null : c.name">{{ c.label }}</option>
+              </select>
+            </label>
+            <label v-if="show('kv_cache_alignment')" class="kv-row">
+              <span>KV cache alignment</span>
+              <input v-model.number="draft.kvCacheAlignment" type="number" min="1" step="1" placeholder="(policy)" />
+            </label>
+            <label v-if="show('vae_tile_frames')" class="kv-row">
+              <span>VAE tile frames</span>
+              <input v-model.number="draft.vaeTileFrames" type="number" min="1" step="1" placeholder="(policy)" />
+            </label>
+            <label v-if="show('attention_tile_rows')" class="kv-row">
+              <span>Attention tile rows</span>
+              <input v-model.number="draft.attentionTileRows" type="number" min="1" step="1" placeholder="(policy)" />
+            </label>
+            <label v-if="show('model_weight_context_mb')" class="kv-row">
+              <span>Model weight context (MB)</span>
+              <input v-model.number="draft.modelWeightContextMb" type="number" min="0" step="1" placeholder="(auto)" />
+            </label>
+            <label v-if="show('vae_weight_context_mb')" class="kv-row">
+              <span>VAE weight context (MB)</span>
+              <input v-model.number="draft.vaeWeightContextMb" type="number" min="0" step="1" placeholder="(auto)" />
+            </label>
+            <label v-if="show('ar_prefill_graph_arena_mb')" class="kv-row">
+              <span>AR prefill arena (MB)</span>
+              <input v-model.number="draft.arPrefillGraphArenaMb" type="number" min="0" step="1" placeholder="(auto)" />
+            </label>
+            <label v-if="show('ar_decode_graph_arena_mb')" class="kv-row">
+              <span>AR decode arena (MB)</span>
+              <input v-model.number="draft.arDecodeGraphArenaMb" type="number" min="0" step="1" placeholder="(auto)" />
+            </label>
+            <label v-if="show('nar_graph_arena_mb')" class="kv-row">
+              <span>NAR arena (MB)</span>
+              <input v-model.number="draft.narGraphArenaMb" type="number" min="0" step="1" placeholder="(auto)" />
+            </label>
+            <label v-if="show('vae_graph_arena_mb')" class="kv-row">
+              <span>VAE arena (MB)</span>
+              <input v-model.number="draft.vaeGraphArenaMb" type="number" min="0" step="1" placeholder="(auto)" />
+            </label>
+            <label v-if="show('nar_window_frames')" class="kv-row">
+              <span>NAR window frames</span>
+              <input v-model.number="draft.narWindowFrames" type="number" min="1" step="1" placeholder="(policy)" />
+            </label>
+            <label v-if="show('nar_overlap_frames')" class="kv-row">
+              <span>NAR overlap frames</span>
+              <input v-model.number="draft.narOverlapFrames" type="number" min="0" step="1" placeholder="(policy)" />
+            </label>
+            <p v-if="show('nar_overlap_frames')" class="faint">Overlap must be less than the window (overlap < window).</p>
+
+            <!-- AR / NAR LoRA adapters (A6) — SNAPSHOT fields (arLora / narLora
+                 + scales ride the Yue2SamplingValues snapshot). -->
+            <label v-if="show('ar_lora') || isYue2" class="kv-row">
+              <span>AR LoRA</span>
+              <input :value="draft.arLora ?? ''" type="text" placeholder="(none)" readonly />
+              <button class="pick" title="Pick a SafeTensors file" @click="pickArLoraFile">File…</button>
+              <button v-if="draft.arLora" class="pick" title="Clear" @click="draft.arLora = null">×</button>
+            </label>
+            <label v-if="show('ar_lora_scale')" class="kv-row">
+              <span>AR LoRA scale</span>
+              <input v-model.number="draft.arLoraScale" type="number" step="0.05" min="0" placeholder="(1.0)" />
+            </label>
+            <label v-if="show('nar_lora') || isYue2" class="kv-row">
+              <span>NAR LoRA</span>
+              <input :value="draft.narLora ?? ''" type="text" placeholder="(none)" readonly />
+              <button class="pick" title="Pick a SafeTensors file" @click="pickNarLoraFile">File…</button>
+              <button v-if="draft.narLora" class="pick" title="Clear" @click="draft.narLora = null">×</button>
+            </label>
+            <label v-if="show('nar_lora_scale')" class="kv-row">
+              <span>NAR LoRA scale</span>
+              <input v-model.number="draft.narLoraScale" type="number" step="0.05" min="0" placeholder="(1.0)" />
+            </label>
+          </template>
+
           <!-- ===== ACE-Step advanced rows ===== -->
-          <template v-if="!isAceMusic">
+          <template v-if="!isAceMusic && !isYue2">
           <!-- Planner LM (text2music / complete / lego) -->
           <label v-if="rowVisible('audio_lm_temperature', 'lmTemperature')" class="kv-row">
             <span>LM temperature</span>

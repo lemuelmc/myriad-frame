@@ -225,8 +225,22 @@ function modelDestPath(
   provider: string,
   url: string,
   filename?: string,
-  diffusionType?: string
+  diffusionType?: string,
+  destOverride?: string
 ): string {
+  // Destination override (yue2 dependencies): a path relative to the models
+  // root (e.g. `diffusion/yue2/audio_cpp/sidecars/foo.json`) honored INSTEAD
+  // of the per-type family dir — the file must land BESIDE the quant GGUFs,
+  // never in the per-type location. Used by BOTH the installed
+  // short-circuit and runModelDownload (the two must never disagree).
+  if (typeof destOverride === 'string' && destOverride.trim() !== '' && safeModelName(destOverride) === undefined) {
+    // The override itself passed the path-safety gate below; a malformed
+    // override degrades to the default derivation rather than escaping the
+    // models root.
+    console.warn(`[downloads] ignoring unsafe destOverride "${destOverride}" — falling back to the default destination`)
+  } else if (typeof destOverride === 'string' && destOverride.trim() !== '') {
+    return join(dataRoot(), 'models', destOverride, entryName(url, filename))
+  }
   return join(modelDestDir(type, provider, diffusionType), entryName(url, filename))
 }
 function latestVersion(): string | undefined {
@@ -591,6 +605,13 @@ export async function downloadModel(
       /** The combined output filename. */
       name: string
     }
+    /**
+     * Destination override (yue2 dependencies): a path relative to the models
+     * root (e.g. `diffusion/yue2/audio_cpp/sidecars/foo.json`) — the file
+     * lands BESIDE the quant GGUFs, never in the per-type location (D5).
+     * Threaded from the companion/dependency target's destOverride.
+     */
+    destOverride?: string
   }
 ): Promise<string> {
   const prov = provider || 'default'
@@ -611,7 +632,7 @@ export async function downloadModel(
   // stale registry entry. A genuine size mismatch falls through to a fresh
   // download, replacing a legacy truncated file.
   if (!force) {
-    const dest = modelDestPath(type, prov, url, opts?.filename, opts?.diffusionType)
+    const dest = modelDestPath(type, prov, url, opts?.filename, opts?.diffusionType, opts?.destOverride)
     if (opts?.split) {
       // Split download: there is no single URL to HEAD, so skip the HEAD-based
       // size check — trust the destination file if it exists (design decision
@@ -655,7 +676,8 @@ export async function downloadModel(
     opts?.headers,
     opts?.filename,
     opts?.diffusionType,
-    opts?.split
+    opts?.split,
+    opts?.destOverride
   )
 }
 
@@ -667,8 +689,9 @@ function startModelDownload(
    headers?: Record<string, string>,
    filename?: string,
    diffusionType?: string,
-   split?: { files: string[]; name: string }
- ): Promise<string> {
+   split?: { files: string[]; name: string },
+   destOverride?: string
+): Promise<string> {
   // A second request for a URL already queued/in-flight joins the existing
   // promise — no re-enqueue, no double download. The join is UNCONDITIONAL
   // (model-collision-hardening plan F6): the map is URL-keyed, so two
@@ -709,7 +732,8 @@ function startModelDownload(
     // `diffusionType` is captured by the work closure alongside
     // headers/filename, so a join's dest and a fresh download's dest derive
     // identically (plan §3.1).
-    work: () => runModelDownload(type, url, provider, force, entry, headers, filename, diffusionType, split)
+    work: () =>
+      runModelDownload(type, url, provider, force, entry, headers, filename, diffusionType, split, destOverride)
   }
   state.modelMap.set(url, entry)
   enqueue(entry)
@@ -730,8 +754,9 @@ async function runModelDownload(
    headers?: Record<string, string>,
    filename?: string,
    diffusionType?: string,
-   split?: { files: string[]; name: string }
- ): Promise<void> {
+   split?: { files: string[]; name: string },
+   destOverride?: string
+): Promise<void> {
    const name = entryName(url, filename)
    // Promoted from the wait-list to an active slot: emit the initial 0-byte
    // progress event now (a merely-queued entry emits nothing).
@@ -750,7 +775,7 @@ async function runModelDownload(
     // Same dest derivation as the installed short-circuit (modelDestPath) so
     // a joined download's dest and a fresh download's dest can never disagree
     // (model-collision-hardening plan §3.1).
-    const finalDest = modelDestPath(type, provider, url, filename, diffusionType)
+    const finalDest = modelDestPath(type, provider, url, filename, diffusionType, destOverride)
     const expected = await downloadToTemp(type, url, provider, entry.abortController.signal, headers)
     // Overwrite warning (plan §3.5, F5): a destination that exists with a
     // DIFFERENT size is the same-(family, provider, basename)-different-URL
