@@ -3198,6 +3198,11 @@ export function registerIpc(): void {
       ...(req.diffusionName ? { diffusionName: req.diffusionName } : {})
     }
     if (typeof req.lyrics === 'string' && req.lyrics.trim()) musicInputs.musicLyrics = req.lyrics
+    // The style/positive prompt (plans/session-input-persistence.md Amendment
+    // §A): non-empty prompt persists; no delete-on-empty here — the send path
+    // never clears a saved prompt (the composer input watcher owns clearing,
+    // matching musicLyrics).
+    if (typeof req.prompt === 'string' && req.prompt.trim()) musicInputs.musicPrompt = req.prompt
     // yue2 D8/A3 persistence: the ABC / semantic-prefix / nar-noise inputs
     // persist through their own keys (clear-on-empty like lyrics) so the
     // composer rows survive a session restore.
@@ -3516,36 +3521,11 @@ export function registerIpc(): void {
     const startedAt = Date.now()
 
     const messageId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
-    const userMsg: ChatMessage = {
-      id: messageId,
-      role: 'user',
-      text: req.prompt,
-      createdAt: Date.now(),
-      // A slim generation record for history — the image GenerationRecord's
-      // required fields (resolution/referencePaths/…) do not apply to music.
-      generation: {
-        createdAt: Date.now(),
-        model: req.model,
-        diffusionType: FAMILY,
-        ...(req.modelProvider ? { modelProvider: req.modelProvider } : {}),
-        ...(req.diffusionName ? { diffusionName: req.diffusionName } : {}),
-        resolution: { width: 0, height: 0 },
-        referencePaths: [],
-        inputImagePaths: [],
-        ...(req.seed != null ? { seed: req.seed } : {}),
-        sessionInputs: session?.inputs ?? undefined
-      }
-    }
-    sessions.addMessage(req.sessionId, userMsg)
-    const assistantMsg: ChatMessage = {
-      id: messageId + '-a',
-      role: 'assistant',
-      text: '',
-      status: 'ok',
-      createdAt: Date.now()
-    }
-    sessions.addMessage(req.sessionId, assistantMsg)
-
+    // Re-read the session AFTER the setInputs write above so the record's
+    // `sessionInputs` snapshot includes the just-sent inputs (the handler-start
+    // fetch predates the persist — plans/session-input-persistence.md
+    // Amendment review note). Falls back to the original fetch on any miss.
+    const recordSession = sessions.get(req.sessionId) ?? session
     // Hand the RESOLVED payload to the spawn: the effective sampling snapshot,
     // the existence-checked audio paths, and the music LoRA pick (omitted when
     // stale). The renderer's raw req fields are overridden wholesale — the
@@ -3560,6 +3540,59 @@ export function registerIpc(): void {
       musicLora: isAceMusic || isYue2 ? undefined : musicLoraPath,
       musicLoraScale: !isAceMusic ? session?.inputs?.musicLoraScale ?? null : null
     }
+    const userMsg: ChatMessage = {
+      id: messageId,
+      role: 'user',
+      text: req.prompt,
+      createdAt: Date.now(),
+      // A generation record for history — the image GenerationRecord's required
+      // fields (resolution/referencePaths/…) do not apply to music, so they
+      // stay placeholder/empty. Built from the RESOLVED payload (resolvedReq),
+      // so a future regenerate can rebuild the exact AudioGenerationRequest
+      // from this record alone (Amendment §B). Family-gated spreads keep
+      // image records lean.
+      generation: {
+        createdAt: Date.now(),
+        model: req.model,
+        diffusionType: FAMILY,
+        ...(req.modelProvider ? { modelProvider: req.modelProvider } : {}),
+        ...(req.diffusionName ? { diffusionName: req.diffusionName } : {}),
+        resolution: { width: 0, height: 0 },
+        referencePaths: [],
+        inputImagePaths: [],
+        ...(req.seed != null ? { seed: req.seed } : {}),
+        sessionInputs: recordSession?.inputs ?? undefined,
+        ...(typeof resolvedReq.lyrics === 'string' && resolvedReq.lyrics.trim() ? { lyrics: resolvedReq.lyrics } : {}),
+        ...(typeof resolvedReq.prompt === 'string' && resolvedReq.prompt.trim() ? { musicPrompt: resolvedReq.prompt } : {}),
+        durationSeconds: resolvedReq.durationSeconds ?? null,
+        musicSampling: resolvedReq.sampling ?? undefined,
+        ...(resolvedReq.audioInputPath ? { audioInputPath: resolvedReq.audioInputPath } : {}),
+        ...(resolvedReq.audioReferencePath ? { audioReferencePath: resolvedReq.audioReferencePath } : {}),
+        ...(resolvedReq.musicLora ? { musicLora: { path: resolvedReq.musicLora, scale: resolvedReq.musicLoraScale ?? null } } : {}),
+        ...(isYue2
+          ? {
+              ...(yue2ResolvedPatch.abcText ? { abcText: yue2ResolvedPatch.abcText } : {}),
+              ...(yue2ResolvedPatch.abcFilePath ? { abcFilePath: yue2ResolvedPatch.abcFilePath } : {}),
+              ...(yue2ResolvedPatch.semanticPrefixText ? { semanticPrefixText: yue2ResolvedPatch.semanticPrefixText } : {}),
+              ...(yue2ResolvedPatch.semanticPrefixFilePath ? { semanticPrefixFilePath: yue2ResolvedPatch.semanticPrefixFilePath } : {}),
+              ...(yue2ResolvedPatch.narNoiseFilePath ? { narNoiseFilePath: yue2ResolvedPatch.narNoiseFilePath } : {}),
+              ...(typeof req.artifactsDir === 'string' && req.artifactsDir.trim() ? { artifactsDir: req.artifactsDir.trim() } : {}),
+              arLora: yue2ResolvedPatch.arLora ?? null,
+              narLora: yue2ResolvedPatch.narLora ?? null
+            }
+          : {})
+      }
+    }
+    sessions.addMessage(req.sessionId, userMsg)
+    const assistantMsg: ChatMessage = {
+      id: messageId + '-a',
+      role: 'assistant',
+      text: '',
+      status: 'ok',
+      createdAt: Date.now()
+    }
+    sessions.addMessage(req.sessionId, assistantMsg)
+
     const gen = audiocpp.generate(binary, resolvedReq, {
       model: modelPath,
       // The resolved sampling's backend is authoritative ('auto' was already

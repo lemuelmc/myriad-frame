@@ -1377,6 +1377,36 @@ export interface GenerationRecord {
    *  record's own `resolution` field instead — see §The resolution restore
    *  (staleness + type) below. */
   sessionInputs?: SessionInputs
+  /** music-only fields (audio:generate turns) — regenerate payload. Absent
+   *  for image turns and legacy sessions (plans/session-input-persistence.md
+   *  Amendment §B); every field is optional so legacy records load unchanged.
+   *  Populated from the RESOLVED request (stale paths already omitted), so a
+   *  future regenerate can rebuild the exact AudioGenerationRequest from the
+   *  user message alone. */
+  lyrics?: string
+  musicPrompt?: string
+  /** resolved duration (-1/absent ⇒ auto) */
+  durationSeconds?: number | null
+  /** the RESOLVED effective sampling snapshot (post normalize + style-merge —
+   *  authoritative; copyAndApply branches on its presence) */
+  musicSampling?: AceStepSamplingValues | AceMusicSamplingValues | Yue2SamplingValues
+  /** resolved existing source-audio path */
+  audioInputPath?: string
+  /** resolved timbre-reference path */
+  audioReferencePath?: string
+  /** resolved LoRA pick */
+  musicLora?: { path?: string; scale?: number | null }
+  /** yue2 */
+  abcText?: string
+  abcFilePath?: string
+  semanticPrefixText?: string
+  semanticPrefixFilePath?: string
+  narNoiseFilePath?: string
+  artifactsDir?: string
+  /** yue2 — RESOLVED AR LoRA adapter path (stale paths already dropped) */
+  arLora?: string | null
+  /** yue2 — RESOLVED NAR LoRA adapter path (same) */
+  narLora?: string | null
 }
 
 /** Composer inputs a session remembers. Optional — legacy session files lack it. */
@@ -1576,6 +1606,15 @@ export interface SessionInputs {
    * image pipeline.
    */
   musicLyrics?: string
+  /**
+   * The style/positive prompt — the ACE-Step / ACE Music `--text` prompt and
+   * the yue2 style prompt (both are `req.prompt` in `AudioGenerationRequest`;
+   * one key serves all three families). Non-empty trimmed string stores,
+   * '' / whitespace CLEARS (musicLyrics' clear semantics). Persisted only
+   * from the composer prompt box while in music mode (the box is SHARED with
+   * image mode). plans/session-input-persistence.md Amendment §A.
+   */
+  musicPrompt?: string
   /** target duration in seconds (-1 = planner/model auto); null/absent ⇒ auto */
   musicDuration?: number | null
   /** RNG seed for the music route; null/absent ⇒ fresh random per run */

@@ -228,6 +228,13 @@ function persistInputs(sessionId: string | null, patch: SessionInputs): void {
     if (patch.musicLyrics.trim()) merged.musicLyrics = patch.musicLyrics
     else delete merged.musicLyrics
   }
+  // musicPrompt (plans/session-input-persistence.md Amendment §A) — the style/
+  // positive prompt; clear-on-empty like musicLyrics (BOTH gates must be
+  // extended for a new key to persist).
+  if (patch.musicPrompt !== undefined) {
+    if (patch.musicPrompt.trim()) merged.musicPrompt = patch.musicPrompt
+    else delete merged.musicPrompt
+  }
   if (patch.musicDuration !== undefined) {
     if (typeof patch.musicDuration === 'number' && patch.musicDuration > 0) merged.musicDuration = patch.musicDuration
     else delete merged.musicDuration
@@ -373,6 +380,13 @@ function flushPendingInputs(): void {
     if (patch.musicLyrics !== undefined) effective.musicLyrics = patch.musicLyrics
     if (patch.musicDuration !== undefined) effective.musicDuration = patch.musicDuration
     if (patch.musicSeed !== undefined) effective.musicSeed = patch.musicSeed
+    // musicPrompt (Amendment §A) — the no-op check's second gate arm: without
+    // it a prompt-only patch would always look unchanged and never persist.
+    // Clear-on-empty semantics match the pending-merge arm above.
+    if (patch.musicPrompt !== undefined) {
+      if (patch.musicPrompt.trim()) effective.musicPrompt = patch.musicPrompt
+      else delete effective.musicPrompt
+    }
     const changed =
       (effective.model ?? undefined) !== (saved.model ?? undefined) ||
       (effective.family ?? undefined) !== (saved.family ?? undefined) ||
@@ -380,7 +394,8 @@ function flushPendingInputs(): void {
       !sameResolution(effective.resolution, saved.resolution) ||
       (effective.musicLyrics ?? undefined) !== (saved.musicLyrics ?? undefined) ||
       (effective.musicDuration ?? undefined) !== (saved.musicDuration ?? undefined) ||
-      (effective.musicSeed ?? undefined) !== (saved.musicSeed ?? undefined)
+      (effective.musicSeed ?? undefined) !== (saved.musicSeed ?? undefined) ||
+      (effective.musicPrompt ?? undefined) !== (saved.musicPrompt ?? undefined)
     if (!changed) continue
     sessionsStore.setInputs(id, patch).catch((err) => {
       console.warn(`[sessions] persisting inputs for session ${id} failed:`, (err as Error)?.message ?? err)
@@ -1735,6 +1750,13 @@ watch(
     abcFilePath.value = inputs?.abcFilePath ?? ''
     musicAudioInput.value = inputs?.musicAudioInput ?? ''
     musicAudioReference.value = inputs?.musicAudioReference ?? ''
+    // musicPrompt (plans/session-input-persistence.md Amendment §A) — the style/
+    // positive prompt, restored on EVERY branch (saved music state survives even
+    // when the model no longer resolves; the composer just shows "Select model").
+    // Guarded by restoreFamily (NOT isMusicMode — false while modelEntry is null
+    // mid-restore): the prompt box is SHARED with image mode, so restoring into
+    // an image session's composer would leak into the next image send.
+    if (restoreFamily !== null) prompt.value = inputs?.musicPrompt ?? ''
     if (!inputs || !inputs.model) {
       // Absent inputs: blank composer — sessions without saved inputs start
       // blank (no inheritance, no backfill). Clearing the model cascades the
@@ -3226,6 +3248,79 @@ function copyAndApply(m: ChatMessage): void {
     void sessionsStore.setInputs(id, patch)
   }
 
+  // --- Music branch (plans/session-input-persistence.md Amendment §D) ---
+  // `g.musicSampling !== undefined` marks a music record — every post-
+  // amendment music turn carries the resolved snapshot; legacy/image records
+  // never do. Restore the music state, re-enter the model half below, and
+  // RETURN before the resolution half: music records carry the placeholder
+  // `resolution: {width:0,height:0}`, which must never reach
+  // resolutions.value.find / isCustomResolution. The earlier prompt/media
+  // restores above are harmless no-ops for music records (the slim record's
+  // empty channel arrays are unconditional).
+  if (g && g.musicSampling !== undefined) {
+    // Record copy authoritative; m.text the fallback (the send path stores the
+    // prompt in the message text too).
+    prompt.value = g.musicPrompt ?? m.text ?? ''
+    musicLyrics.value = g.lyrics ?? ''
+    // Duration / seed refs (+ the random flag when the record's seed is null).
+    const dur = g.durationSeconds
+    musicDuration.value = typeof dur === 'number' && dur > 0 ? dur : null
+    lastHandledDuration = musicDuration.value
+    if (typeof g.seed === 'number' && isValidSeed(g.seed)) {
+      musicSeed.value = g.seed
+      musicSeedRandom.value = false
+      lastHandledSeed = g.seed
+    } else {
+      musicSeed.value = null
+      musicSeedRandom.value = true
+      lastHandledSeed = null
+    }
+    // Family slot snapshot routed by the record's diffusionType — the resolved
+    // snapshot never clobbers the session's live composer family. JSON
+    // round-trip: the record's snapshot may be reactive-derived; the sync
+    // setInputs below ships it over IPC.
+    const snap = JSON.parse(JSON.stringify(g.musicSampling)) as AceStepSamplingValues
+    if (g.diffusionType === 'ace_music') {
+      musicSampling.value = null
+      musicYue2Sampling.value = null
+      musicAceMusicSampling.value = snap as AceMusicSamplingValues
+    } else if (g.diffusionType === 'yue2') {
+      musicSampling.value = null
+      musicAceMusicSampling.value = null
+      musicYue2Sampling.value = snap as Yue2SamplingValues
+    } else {
+      musicAceMusicSampling.value = null
+      musicYue2Sampling.value = null
+      musicSampling.value = snap
+    }
+    musicAudioInput.value = g.audioInputPath ?? ''
+    musicAudioReference.value = g.audioReferencePath ?? ''
+    // SessionInputs-mapped keys (musicLora / musicPrompt) via the SAME
+    // synchronous setInputs patch pattern as the image branch above — the
+    // record's { path, scale } splits back out (the whitelist stores them
+    // separately); null clears.
+    if (sessionsStore.activeId) {
+      const id = sessionsStore.activeId
+      const patch: SessionInputs = {
+        musicLora: g.musicLora?.path ? { path: g.musicLora.path } : null,
+        musicLoraScale: g.musicLora?.scale ?? null,
+        musicPrompt: g.musicPrompt ?? ''
+      }
+      void sessionsStore.setInputs(id, patch)
+    }
+    // Model restore REUSES the two-branch block below — for yue2 the resolved
+    // model IS the family signal (isYue2Family reads modelEntry.diffusionType)
+    // and the family slot routing keys on g.diffusionType regardless.
+    const resolvedM = resolveModelForRecord(g)
+    if (resolvedM) modelEntry.value = resolvedM
+    // Return BEFORE the resolution half (see above).
+    nextTick(() => {
+      const wrap = document.querySelector('.composer-wrap') as HTMLElement | null
+      wrap?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
+    return
+  }
+
   // --- Model + resolution restore (full turn reconfiguration) ---
   // Reuse the session-restore watcher's exact two-branch logic: the same-entry
   // case is the common one and must apply the resolution directly, because a
@@ -3263,6 +3358,16 @@ function copyAndApply(m: ChatMessage): void {
     const wrap = document.querySelector('.composer-wrap') as HTMLElement | null
     wrap?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   })
+}
+
+/** Prompt textarea @input: the box is SHARED between image and music modes —
+ *  persist as musicPrompt ONLY in music mode (isMusicMode; by @input time
+ *  modelEntry is always set), so typing an image prompt can never overwrite
+ *  the session's saved music style prompt. No watcher here by design — the
+ *  restore/copyAndApply assignments must not feed back into a persist (no
+ *  echo loop). plans/session-input-persistence.md Amendment §A. */
+function onPromptInput(): void {
+  if (isMusicMode.value) persistInputs(sessionsStore.activeId, { musicPrompt: prompt.value })
 }
 
 function autoGrow(): void {
@@ -3801,7 +3906,7 @@ function fmtBytes(n: number): string {
             :placeholder="isYue2Family ? 'Style prompt (required — e.g. upbeat pop, female vocals)' : isMusicMode ? 'Describe the music you want to create…' : 'Describe the image you want to create…'"
             :disabled="busy || enhancing"
             :class="{ 'drag-over': dragActive, 'enhance-busy': enhancing }"
-            @input="autoGrow()"
+            @input="autoGrow(); onPromptInput()"
             @keydown.enter.exact.prevent="sendOrGenerate()"
             @dragover="onDragOver($event)"
             @dragleave="onDragLeave($event)"

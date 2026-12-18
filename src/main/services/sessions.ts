@@ -340,6 +340,14 @@ export function createSessionsService(): SessionsService {
       if (t) merged.musicLyrics = t
       else delete merged.musicLyrics
     }
+    // musicPrompt (plans/session-input-persistence.md Amendment §A) — the
+    // ACE-Step / ACE Music --text prompt / yue2 style prompt; musicLyrics'
+    // clear semantics (non-empty trimmed stores, ''/whitespace CLEARS).
+    if (typeof patch.musicPrompt === 'string') {
+      const t = patch.musicPrompt.trim()
+      if (t) merged.musicPrompt = t
+      else delete merged.musicPrompt
+    }
     if (patch.musicDuration !== undefined) {
       if (typeof patch.musicDuration === 'number' && Number.isFinite(patch.musicDuration) && patch.musicDuration > 0) {
         merged.musicDuration = patch.musicDuration
