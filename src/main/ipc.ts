@@ -46,7 +46,9 @@ import type {
   RuntimeKey,
   RuntimeVersionInfo,
   SamplingDefaults,
+  MovePayload,
   Session,
+  SessionFolder,
   SessionInputs,
   Settings,
   ThemeKey,
@@ -1316,7 +1318,7 @@ export function registerIpc(): void {
   // ---------- sessions ----------
   ipcMain.handle('sessions:list', (): Session[] => sessions.list())
   ipcMain.handle('sessions:get', (_e, id: string): Session | null => sessions.get(id))
-  ipcMain.handle('sessions:create', (_e, name?: string): Session => sessions.create(name))
+  ipcMain.handle('sessions:create', (_e, name?: string, folderId?: string | null): Session => sessions.create(name, folderId))
   ipcMain.handle('sessions:rename', (_e, id: string, name: string): Session => sessions.rename(id, name))
   ipcMain.handle('sessions:remove', (_e, id: string): void => sessions.remove(id))
   ipcMain.handle(
@@ -1327,6 +1329,47 @@ export function registerIpc(): void {
     'sessions:setInputs',
     (_e, id: string, patch: SessionInputs): Session => sessions.setInputs(id, patch)
   )
+
+  // ---------- session folders (plans/session-folders.md) ----------
+  ipcMain.handle('sessions:foldersList', (): SessionFolder[] => sessions.foldersList())
+  ipcMain.handle('sessions:folderCreate', (_e, name: string, parentId?: string | null): SessionFolder => sessions.folderCreate(name, parentId))
+  ipcMain.handle('sessions:folderRename', (_e, id: string, name: string): void => sessions.folderRename(id, name))
+  /**
+   * Folder removal. The busy-session guard lives HERE (not in the service):
+   * activeGens is module state in ipc.ts, and gen:done persists the assistant
+   * message via sessions.addMessage — which throws for a missing session file
+   * — so deleting mid-run would surface a confusing error and orphan the
+   * output dir. Delete mode walks the folder's descendant sessions and
+   * rejects if any has a generation in flight (including the converting
+   * phase); the renderer catches this and toasts. Unparent mode is unaffected
+   * (no files touched). The handler returns the service's string[] of removed
+   * session ids verbatim so the store can filter them out without a refetch.
+   */
+  ipcMain.handle('sessions:folderRemove', (_e, id: string, mode: 'unparent' | 'delete'): string[] => {
+    if (mode === 'delete') {
+      // Walk the folder + descendant folders → collect contained session ids.
+      const folders = sessions.foldersList()
+      const folderIds = new Set<string>([id])
+      const stack = [id]
+      while (stack.length) {
+        const cur = stack.pop() as string
+        for (const f of folders) {
+          if (f.parentId === cur && !folderIds.has(f.id)) {
+            folderIds.add(f.id)
+            stack.push(f.id)
+          }
+        }
+      }
+      const contained = sessions.list().filter((s) => s.folderId != null && folderIds.has(s.folderId))
+      for (const s of contained) {
+        if (activeGens.has(s.id)) {
+          throw new Error('Stop the running generation before deleting')
+        }
+      }
+    }
+    return sessions.folderRemove(id, mode)
+  })
+  ipcMain.handle('sessions:move', (_e, payload: MovePayload): void => sessions.moveItems(payload))
 
   // ---------- generation ----------
   /**

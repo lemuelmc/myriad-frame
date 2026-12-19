@@ -41,7 +41,9 @@ import type {
   RuntimeCheckResult,
   RuntimeKey,
   RuntimeVersionInfo,
+  MovePayload,
   Session,
+  SessionFolder,
   SessionInputs,
   Settings,
   ThemeKey,
@@ -232,13 +234,25 @@ const api = {
   // sessions
   sessionsList: (): Promise<Session[]> => ipcRenderer.invoke('sessions:list'),
   sessionsGet: (id: string): Promise<Session | null> => ipcRenderer.invoke('sessions:get', id),
-  sessionsCreate: (name?: string): Promise<Session> => ipcRenderer.invoke('sessions:create', name),
+  sessionsCreate: (name?: string, folderId?: string | null): Promise<Session> =>
+    ipcRenderer.invoke('sessions:create', name, folderId),
   sessionsRename: (id: string, name: string): Promise<Session> => ipcRenderer.invoke('sessions:rename', id, name),
   sessionsRemove: (id: string): Promise<void> => ipcRenderer.invoke('sessions:remove', id),
   sessionsRemoveMessage: (id: string, messageId: string): Promise<Session> =>
     ipcRenderer.invoke('sessions:removeMessage', id, messageId),
   sessionsSetInputs: (id: string, patch: SessionInputs): Promise<Session> =>
     ipcRenderer.invoke('sessions:setInputs', id, patch),
+
+  // session folders (plans/session-folders.md)
+  sessionsFoldersList: (): Promise<SessionFolder[]> => ipcRenderer.invoke('sessions:foldersList'),
+  sessionsFolderCreate: (name: string, parentId?: string | null): Promise<SessionFolder> =>
+    ipcRenderer.invoke('sessions:folderCreate', name, parentId),
+  sessionsFolderRename: (id: string, name: string): Promise<void> => ipcRenderer.invoke('sessions:folderRename', id, name),
+  /** Returns the ids of all removed sessions (empty for 'unparent'). */
+  sessionsFolderRemove: (id: string, mode: 'unparent' | 'delete'): Promise<string[]> =>
+    ipcRenderer.invoke('sessions:folderRemove', id, mode),
+  /** One channel for session AND folder reparent/reorder. */
+  sessionsMove: (payload: MovePayload): Promise<void> => ipcRenderer.invoke('sessions:move', payload),
 
   // masks (data/tmp/masks — inpaint / outpaint)
   /** Persist the painted mask (and padded init image for outpaint) as PNGs. */

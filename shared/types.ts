@@ -1682,6 +1682,34 @@ export interface Session {
   messages: ChatMessage[]
   /** remembered composer inputs (selected model + resolution) */
   inputs?: SessionInputs
+  /** containing session folder; null/absent = top level (plans/session-folders.md).
+   *  Absent on legacy files — treated as root/unsorted (zero migration). */
+  folderId?: string | null
+  /** manual position among folder siblings; absent = updatedAt fallback sort */
+  order?: number | null
+}
+
+/** A user-created folder organizing sessions (plans/session-folders.md). Lives in
+ *  the single index file `data/sessions-folders.json`; nothing is created on disk
+ *  per folder (names are display-only, slashes allowed). */
+export interface SessionFolder {
+  id: string
+  name: string
+  /** null = top level; supports arbitrary nesting */
+  parentId: string | null
+  /** manual sibling order; null = createdAt fallback (folders first, order asc) */
+  order: number | null
+  createdAt: number
+}
+
+/** ONE payload for all reparent/reorder operations (sessions AND folders). */
+export interface MovePayload {
+  kind: 'session' | 'folder'
+  id: string
+  /** target folder; null = move to top level */
+  targetFolderId: string | null
+  /** desired position among the target's siblings; absent = append at max+1 */
+  index?: number
 }
 
 // ---------- settings (data/settings.json) ----------

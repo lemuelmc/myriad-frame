@@ -6,11 +6,13 @@
  */
 
 import { defineStore } from 'pinia'
-import type { Session, SessionInputs } from '@shared/types'
+import type { MovePayload, Session, SessionFolder, SessionInputs } from '@shared/types'
 
 export const useSessionsStore = defineStore('sessions', {
   state: () => ({
     sessions: [] as Session[],
+    /** Flat folder index (plans/session-folders.md) — the tree is a pure projection. */
+    folders: [] as SessionFolder[],
     activeId: null as string | null
   }),
   getters: {
@@ -31,18 +33,72 @@ export const useSessionsStore = defineStore('sessions', {
         }
       }
       return undefined
+    },
+    /**
+     * Folders + sessions for one tree level. `folderId` is resolved
+     * defensively: an orphan folderId pointing at a deleted/missing folder is
+     * treated as root (orphan-tolerant read, plans/session-folders.md).
+     */
+    childrenOf(): (folderId: string | null) => { folders: SessionFolder[]; sessions: Session[] } {
+      const known = new Set(this.folders.map((f) => f.id))
+      const resolve = (fid: string | null | undefined): string | null =>
+        fid && known.has(fid) ? fid : null
+      return (folderId: string | null) => ({
+        folders: this.folders.filter((f) => resolve(f.parentId) === folderId),
+        sessions: this.sessions.filter((s) => resolve(s.folderId) === folderId)
+      })
+    },
+    /**
+     * Sort one level's folders: manual `order` ascending (nulls after, by
+     * createdAt ascending — oldest-created first).
+     */
+    sortedFolders(): (parentId: string | null) => SessionFolder[] {
+      return (parentId: string | null) => {
+        const items = this.folders.filter((f) => (f.parentId ?? null) === parentId)
+        return [...items].sort((a, b) => {
+          const ao = a.order
+          const bo = b.order
+          if (ao != null && bo != null) return ao - bo
+          if (ao != null) return -1
+          if (bo != null) return 1
+          return a.createdAt - b.createdAt
+        })
+      }
+    },
+    /**
+     * Sort one level's sessions: ordered sessions by `order` ascending, then
+     * unordered sessions by `updatedAt` descending (most recent first — the
+     * existing behavior preserved for untouched lists).
+     */
+    sortedSessions(): (parentId: string | null) => Session[] {
+      const known = new Set(this.folders.map((f) => f.id))
+      const resolve = (fid: string | null | undefined): string | null =>
+        fid && known.has(fid) ? fid : null
+      return (parentId: string | null) => {
+        const items = this.sessions.filter((s) => resolve(s.folderId) === parentId)
+        return [...items].sort((a, b) => {
+          const ao = a.order
+          const bo = b.order
+          if (ao != null && bo != null) return ao - bo
+          if (ao != null) return -1
+          if (bo != null) return 1
+          return b.updatedAt - a.updatedAt
+        })
+      }
     }
   },
   actions: {
     async load() {
       this.sessions = await window.api.sessionsList()
+      this.folders = await window.api.sessionsFoldersList()
       if (!this.activeId && this.sessions.length > 0) this.activeId = this.sessions[0].id
-      // First launch: no sessions yet — create one so the user can start
-      // typing immediately instead of hitting "No active session".
-      if (!this.activeId) await this.create()
+      // First launch: no sessions AND no folders — create one so the user can
+      // start typing immediately. When folders exist but zero sessions do, the
+      // tree is NOT empty — no auto-create (plans/session-folders.md).
+      if (!this.activeId && this.sessions.length === 0 && this.folders.length === 0) await this.create()
     },
-    async create(name?: string) {
-      const s = await window.api.sessionsCreate(name)
+    async create(name?: string, folderId?: string | null) {
+      const s = await window.api.sessionsCreate(name, folderId ?? null)
       this.sessions.unshift(s)
       this.activeId = s.id
       return s
@@ -66,6 +122,59 @@ export const useSessionsStore = defineStore('sessions', {
     async select(id: string) {
       this.activeId = id
     },
+
+    // ---------- folder ops (plans/session-folders.md) ----------
+
+    async createFolder(name: string, parentId?: string | null) {
+      const f = await window.api.sessionsFolderCreate(name, parentId ?? null)
+      this.folders.push(f)
+      return f
+    },
+    async renameFolder(id: string, name: string) {
+      await window.api.sessionsFolderRename(id, name)
+      this.folders = await window.api.sessionsFoldersList()
+    },
+    /**
+     * Remove a folder ('unparent' keeps sessions at the deleted folder's
+     * parent; 'delete' removes contained sessions too). The main process
+     * returns the ids of all removed sessions — the store filters them out
+     * of `sessions` without a sessionsList refetch, and re-homes `activeId`
+     * when the active session was deleted (mirroring remove()).
+     */
+    async removeFolder(id: string, mode: 'unparent' | 'delete') {
+      const removedIds = await window.api.sessionsFolderRemove(id, mode)
+      this.folders = await window.api.sessionsFoldersList()
+      if (removedIds.length) {
+        const gone = new Set(removedIds)
+        this.sessions = this.sessions.filter((s) => !gone.has(s.id))
+        if (this.activeId && gone.has(this.activeId)) this.activeId = this.sessions[0]?.id ?? null
+      }
+    },
+    /**
+     * ONE channel for all reparent/reorder ops. Optimistic store update +
+     * API call; error ⇒ reload from main. The payload is sent as a PLAIN
+     * object literal — reactive Proxies fail ipcRenderer.invoke's
+     * structured-clone (SettingsDialog clone-failure precedent).
+     */
+    async moveItem(payload: MovePayload) {
+      const plain: MovePayload = {
+        kind: payload.kind,
+        id: payload.id,
+        targetFolderId: payload.targetFolderId,
+        ...(payload.index !== undefined ? { index: payload.index } : {})
+      }
+      try {
+        await window.api.sessionsMove(plain)
+        this.folders = await window.api.sessionsFoldersList()
+        this.sessions = await window.api.sessionsList()
+      } catch {
+        // Reload from main so the UI reflects the authoritative state.
+        this.folders = await window.api.sessionsFoldersList()
+        this.sessions = await window.api.sessionsList()
+        throw new Error('Move failed')
+      }
+    },
+
     /**
      * Merge composer-input patches into a session's saved `inputs`. The id is
      * passed explicitly — a debounced flush may target a session that is no

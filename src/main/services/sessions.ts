@@ -6,10 +6,22 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { SCHEDULER_MODEL_DEFAULT, isValidSeed, normalizeAceMusicOverrides, normalizeAceStepOverrides, normalizeYue2Overrides } from '@shared/types'
-import type { AdetailerSettings, ChatMessage, LoraApplyMode, Session, SessionControlNet, SessionInputs, SessionIpAdapter, SessionLora } from '@shared/types'
+import type {
+  AdetailerSettings,
+  ChatMessage,
+  LoraApplyMode,
+  MovePayload,
+  Session,
+  SessionControlNet,
+  SessionFolder,
+  SessionInputs,
+  SessionIpAdapter,
+  SessionLora
+} from '@shared/types'
 import { dataRoot } from './data'
+import { resizeDir } from './resize'
 
 function sessionsRoot(): string {
   return join(dataRoot(), 'sessions')
@@ -19,6 +31,11 @@ function sessionPath(id: string): string {
   return join(sessionsRoot(), `${id}.json`)
 }
 
+/** The single folder index file beside the sessions/ dir (plans/session-folders.md). */
+function foldersIndexPath(): string {
+  return join(dataRoot(), 'sessions-folders.json')
+}
+
 function newId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
 }
@@ -26,13 +43,21 @@ function newId(): string {
 export interface SessionsService {
   list: () => Session[]
   get: (id: string) => Session | null
-  create: (name?: string) => Session
+  create: (name?: string, folderId?: string | null) => Session
   rename: (id: string, name: string) => Session
   remove: (id: string) => void
   addMessage: (id: string, msg: ChatMessage) => Session
   updateMessage: (id: string, messageId: string, patch: Partial<ChatMessage>) => Session
   removeMessage: (id: string, messageId: string) => Session
   setInputs: (id: string, patch: SessionInputs) => Session
+  /** Folder ops (plans/session-folders.md) */
+  foldersList: () => SessionFolder[]
+  folderCreate: (name: string, parentId?: string | null) => SessionFolder
+  folderRename: (id: string, name: string) => void
+  /** Remove a folder. Returns the ids of all removed sessions (empty for 'unparent'). */
+  folderRemove: (id: string, mode: 'unparent' | 'delete') => string[]
+  /** One channel for session AND folder reparent/reorder. */
+  moveItems: (payload: MovePayload) => void
 }
 
 export function createSessionsService(): SessionsService {
@@ -61,13 +86,20 @@ export function createSessionsService(): SessionsService {
       .sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
-  function create(name?: string): Session {
+  function create(name?: string, folderId?: string | null): Session {
+    // Validate the target folder exists (when provided). A missing folderId is
+    // a hard error — the session would silently land at the wrong level.
+    if (folderId !== undefined && folderId !== null && !readFolders().some((f) => f.id === folderId)) {
+      throw new Error(`Folder ${folderId} not found`)
+    }
     const s: Session = {
       id: newId(),
       name: name?.trim() || `Session ${list().length + 1}`,
       createdAt: Date.now(),
       updatedAt: Date.now(),
-      messages: []
+      messages: [],
+      folderId: folderId ?? null,
+      order: null
     }
     write(s)
     return s
@@ -436,6 +468,276 @@ export function createSessionsService(): SessionsService {
     return s
   }
 
+  // ---------- folder index (plans/session-folders.md) ----------
+
+  /** Read the folder index. Missing/corrupt file ⇒ [] (defensive, like read()). */
+  function readFolders(): SessionFolder[] {
+    const p = foldersIndexPath()
+    if (!existsSync(p)) return []
+    try {
+      const raw = JSON.parse(readFileSync(p, 'utf-8')) as { folders?: SessionFolder[] }
+      return Array.isArray(raw.folders) ? raw.folders : []
+    } catch {
+      return []
+    }
+  }
+
+  /** Whole-array rewrite of the folder index (project's simple JSON style). */
+  function writeFolders(folders: SessionFolder[]): void {
+    writeFileSync(foldersIndexPath(), JSON.stringify({ folders }, null, 2))
+  }
+
+  function foldersList(): SessionFolder[] {
+    return readFolders()
+  }
+
+  /** Normalize a folder name: trimmed, non-empty (capped); slashes allowed (display-only). */
+  function cleanFolderName(name: string): string {
+    return name.trim().slice(0, 120)
+  }
+
+  function folderCreate(name: string, parentId?: string | null): SessionFolder {
+    const trimmed = cleanFolderName(name)
+    if (!trimmed) throw new Error('Folder name is empty')
+    if (parentId !== undefined && parentId !== null && !readFolders().some((f) => f.id === parentId)) {
+      throw new Error(`Folder ${parentId} not found`)
+    }
+    const folder: SessionFolder = {
+      id: newId(),
+      name: trimmed,
+      parentId: parentId ?? null,
+      order: null,
+      createdAt: Date.now()
+    }
+    writeFolders([...readFolders(), folder])
+    return folder
+  }
+
+  /** Rename a folder; empty name keeps the old one (mirrors rename() semantics). */
+  function folderRename(id: string, name: string): void {
+    const folders = readFolders()
+    const folder = folders.find((f) => f.id === id)
+    if (!folder) throw new Error(`Folder ${id} not found`)
+    const trimmed = cleanFolderName(name)
+    if (trimmed) folder.name = trimmed
+    writeFolders(folders)
+  }
+
+  /**
+   * Collect every descendant folder id of `folderId` (exclusive of the folder
+   * itself). Used by the cycle guard and the recursive delete.
+   */
+  function descendantFolderIds(folders: SessionFolder[], folderId: string): string[] {
+    const out: string[] = []
+    const stack = [folderId]
+    while (stack.length) {
+      const cur = stack.pop() as string
+      for (const f of folders) {
+        if (f.parentId === cur && !out.includes(f.id)) {
+          out.push(f.id)
+          stack.push(f.id)
+        }
+      }
+    }
+    return out
+  }
+
+  /**
+   * Remove a folder. Returns the ids of all removed sessions (empty for
+   * 'unparent' mode) so the store can drop exactly those entries without a
+   * sessionsList refetch.
+   *
+   * - 'unparent': contained folders + sessions get folderId = the deleted
+   *   folder's parentId AND order = null (their old order values were relative
+   *   to the deleted folder's sibling set and would collide with the target
+   *   level's existing orders — nulling them makes them fall back to the
+   *   updatedAt/createdAt sort at the new level); then the folder is removed.
+   * - 'delete': recursively remove contained folders and sessions, cleaning up
+   *   each session's referenced media (message.image paths, data/output/<id>/,
+   *   and data/media/resize/ attachments referenced by the session).
+   *
+   * The BUSY-session guard lives in the ipc.ts handler (activeGens is module
+   * state there, not part of this service).
+   */
+  function folderRemove(id: string, mode: 'unparent' | 'delete'): string[] {
+    const folders = readFolders()
+    const folder = folders.find((f) => f.id === id)
+    if (!folder) throw new Error(`Folder ${id} not found`)
+    const all = list()
+    if (mode === 'unparent') {
+      const parentId = folder.parentId
+      // Re-home contained folders + sessions to the deleted folder's parent,
+      // resetting their manual order (see doc comment above).
+      const kept = folders
+        .filter((f) => f.id !== id)
+        .map((f) => {
+          if (f.parentId === id) {
+            return { ...f, parentId, order: null }
+          }
+          return f
+        })
+      writeFolders(kept)
+      for (const s of all) {
+        if (s.folderId === id) {
+          s.folderId = parentId
+          s.order = null
+          write(s)
+        }
+      }
+      return []
+    }
+    // delete mode
+    const folderIds = new Set([id, ...descendantFolderIds(folders, id)])
+    const removedSessions = all.filter((s) => s.folderId != null && folderIds.has(s.folderId))
+    writeFolders(folders.filter((f) => !folderIds.has(f.id)))
+    for (const s of removedSessions) {
+      removeSessionWithMedia(s)
+    }
+    return removedSessions.map((s) => s.id)
+  }
+
+  /**
+   * Delete a session JSON + every artifact it references: each message's
+   * image.path (when it exists), the data/output/<sessionId>/ directory, and
+   * any user-attached input media under data/media/resize/ that the session
+   * references (ONLY paths under that dir and referenced by THIS session —
+   * never a blanket dir wipe; files may be shared by reference).
+   */
+  function removeSessionWithMedia(s: Session): void {
+    // 1. Generated image/video paths referenced by messages.
+    for (const m of s.messages) {
+      if (m.image && existsSync(m.image.path)) rmSync(m.image.path, { force: true })
+    }
+    // 2. The session's output directory (generated images, videos, music
+    //    wavs, upscale results — everything the pipeline wrote for this run).
+    const outDir = join(dataRoot(), 'output', s.id)
+    if (existsSync(outDir)) rmSync(outDir, { recursive: true, force: true })
+    // 3. User-attached input media under data/media/resize/ — only files the
+    //    session actually references. Message path fields that live under the
+    //    resize dir are collected and removed individually.
+    const resizeRoot = resolve(resizeDir())
+    const refPaths = new Set<string>()
+    for (const m of s.messages) {
+      const candidates: Array<string | undefined> = [
+        ...(m.refs ?? []),
+        m.audioPath,
+        ...(m.audioReferencePaths ?? []),
+        m.controlVideoPath,
+        m.endImagePath,
+        ...(m.videoReferencePaths ?? []),
+        m.videoInputPath,
+        m.abcPath,
+        m.semanticPath
+      ]
+      for (const p of candidates) {
+        if (typeof p === 'string' && p) refPaths.add(p)
+      }
+    }
+    for (const p of refPaths) {
+      const rp = resolve(p)
+      if (rp.startsWith(resizeRoot + sep) && existsSync(rp)) rmSync(rp, { force: true })
+    }
+    // 4. The session JSON itself.
+    remove(s.id)
+  }
+
+  /**
+   * Compact a sibling level's manual order values so they stay contiguous
+   * integers 0..n-1 (null-order siblings keep falling back to the default
+   * sort — only numeric orders are shifted). Called after a reparent so two
+   * siblings never share an order value.
+   */
+  function compactOrders<T extends { order?: number | null }>(items: T[]): void {
+    const withOrder = items.filter((i) => typeof i.order === 'number' && Number.isFinite(i.order))
+    withOrder.sort((a, b) => (a.order as number) - (b.order as number))
+    withOrder.forEach((i, idx) => {
+      i.order = idx
+    })
+  }
+
+  /**
+   * Place `item` at position `index` among `siblings` (already sorted by
+   * order, item excluded), assigning an explicit order value; absent/invalid
+   * index ⇒ append at max+1. The caller compacts the level afterwards.
+   */
+  function placeAt<T extends { order?: number | null }>(item: T, index: number | undefined, siblings: T[]): void {
+    const numericOrders = siblings
+      .map((s) => (typeof s.order === 'number' && Number.isFinite(s.order) ? s.order : null))
+      .filter((o): o is number => o !== null)
+    if (typeof index === 'number' && Number.isFinite(index) && index >= 0) {
+      const idx = Math.min(Math.floor(index), siblings.length)
+      if (idx >= siblings.length) {
+        item.order = numericOrders.length ? Math.max(...numericOrders) + 1 : 0
+      } else {
+        // Shift the sibling at idx up by one, then insert here.
+        const cur = siblings[idx].order
+        siblings[idx].order = (typeof cur === 'number' && Number.isFinite(cur) ? cur : idx) + 1
+        item.order = idx
+      }
+    } else {
+      item.order = numericOrders.length ? Math.max(...numericOrders) + 1 : 0
+    }
+  }
+
+  /**
+   * ONE channel for all reparent/reorder operations.
+   *
+   * - Session move: set folderId + order = index (when provided; else append
+   *   with order = max+1).
+   * - Folder move: cycle guard (reject self/descendant targets), then
+   *   reparent + reorder.
+   * - The target folder must exist; invalid target ⇒ error.
+   * - Descendant index shift: siblings at/after the insertion index shift up
+   *   by 1; the old level's gap is compacted — manual order values stay
+   *   contiguous integers.
+   *
+   * NOTE: every write() stamps updatedAt = Date.now(), so shifted siblings'
+   * updatedAt bumps too — harmless for ordering (they sort by manual order).
+   */
+  function moveItems(payload: MovePayload): void {
+    const folders = readFolders()
+    const targetId = payload.targetFolderId
+    if (targetId !== null && !folders.some((f) => f.id === targetId)) {
+      throw new Error(`Folder ${targetId} not found`)
+    }
+    if (payload.kind === 'folder') {
+      const folder = folders.find((f) => f.id === payload.id)
+      if (!folder) throw new Error(`Folder ${payload.id} not found`)
+      // Cycle guard: the target must not be the folder itself or any descendant.
+      if (targetId === folder.id || descendantFolderIds(folders, folder.id).includes(targetId as string)) {
+        throw new Error('Cannot move a folder into itself or its own descendant')
+      }
+      const oldParent = folder.parentId
+      folder.parentId = targetId
+      // Target-level index placement (manual-order folders only).
+      const targetSiblings = folders
+        .filter((f) => f.parentId === targetId && f.id !== folder.id)
+        .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
+      placeAt(folder, payload.index, targetSiblings)
+      compactOrders(folders.filter((f) => f.parentId === targetId))
+      if (oldParent !== targetId) compactOrders(folders.filter((f) => f.parentId === oldParent))
+      writeFolders(folders)
+      return
+    }
+    // session move
+    const all = list()
+    const s = all.find((x) => x.id === payload.id)
+    if (!s) throw new Error(`Session ${payload.id} not found`)
+    const oldFolder = s.folderId ?? null
+    s.folderId = targetId
+    const targetSiblings = all
+      .filter((x) => (x.folderId ?? null) === targetId && x.id !== s.id)
+      .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
+    placeAt(s, payload.index, targetSiblings)
+    compactOrders(all.filter((x) => (x.folderId ?? null) === targetId))
+    if (oldFolder !== targetId) compactOrders(all.filter((x) => (x.folderId ?? null) === oldFolder))
+    // Persist every session whose folderId/order may have changed: the moved
+    // one, plus every sibling at the target and old levels (compaction may
+    // have shifted their order).
+    const touched = all.filter((x) => (x.folderId ?? null) === targetId || (x.folderId ?? null) === oldFolder || x.id === s.id)
+    for (const x of touched) write(x)
+  }
+
   return {
     list,
     get: read,
@@ -445,6 +747,11 @@ export function createSessionsService(): SessionsService {
     addMessage,
     updateMessage,
     removeMessage,
-    setInputs
+    setInputs,
+    foldersList,
+    folderCreate,
+    folderRename,
+    folderRemove,
+    moveItems
   }
 }

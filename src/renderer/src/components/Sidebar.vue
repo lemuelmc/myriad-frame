@@ -5,14 +5,18 @@ License: Apache License 2.0 — permissive; allows use, modification, and distri
 (commercial or private) provided the license notice and copyright are preserved.
 -->
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 import type { Session } from '@shared/types'
 import { useGenerationStore } from '../stores/generation'
 import { useSessionsStore } from '../stores/sessions'
 import { useSettingsStore } from '../stores/settings'
 import { toast } from '../toast'
-import { confirm } from '../confirm'
+import { confirm, confirmChoice } from '../confirm'
 import { normalizeForSearch } from '../search'
+import SessionTree from './SessionTree.vue'
+import ContextMenu from './ContextMenu.vue'
+import type { ContextMenuItem } from './ContextMenu.vue'
+import MoveToPicker from './MoveToPicker.vue'
 import logoTiny from '../../../assets/logo-square-tiny.png'
 
 defineProps<{ width: number }>()
@@ -32,11 +36,24 @@ const searchInput = ref<HTMLInputElement | null>(null)
 const searchQuery = ref('')
 const searchNeedle = computed(() => normalizeForSearch(searchQuery.value).trim())
 
+/** Expanded folder ids for the tree (default: all collapsed; in-memory only). */
+const expanded = reactive(new Set<string>())
+/** The folder being dragged (invalid-target dimming in SessionTree). */
+const draggingFolderId = ref<string | null>(null)
+
+/** Context menu state (ContextMenu.vue teleports to body). */
+const ctx = ref<{ x: number; y: number; items: ContextMenuItem[] } | null>(null)
+/** "Move to…" picker state. */
+const moveTo = ref<{ kind: 'session' | 'folder'; id: string } | null>(null)
+
 const filteredSessions = computed(() => {
   const needle = searchNeedle.value
   if (!needle) return sessionsStore.sessions
   return sessionsStore.sessions.filter((s) => matchesSessionSearch(s, needle))
 })
+
+/** True when the tree is fully empty (no folders AND no sessions). */
+const treeEmpty = computed(() => sessionsStore.sessions.length === 0 && sessionsStore.folders.length === 0)
 
 function matchesSessionSearch(s: Session, needle: string): boolean {
   if (normalizeForSearch(s.name).includes(needle)) return true
@@ -68,6 +85,48 @@ function startCreate(): void {
   })
 }
 
+/** Inline "New folder" input state (top level when parentId is null). */
+const creatingFolder = ref(false)
+const newFolderName = ref('')
+const newFolderEl = ref<HTMLInputElement | null>(null)
+const newFolderParent = ref<string | null>(null)
+let folderConfirming = false
+
+function startCreateFolder(parentId: string | null = null): void {
+  newFolderName.value = 'New folder'
+  newFolderParent.value = parentId
+  creatingFolder.value = true
+  // Auto-expand the parent so the new folder is visible when created.
+  if (parentId) expanded.add(parentId)
+  void nextTick(() => {
+    newFolderEl.value?.focus()
+    newFolderEl.value?.select()
+  })
+}
+
+async function confirmCreateFolder(): Promise<void> {
+  if (folderConfirming) return
+  folderConfirming = true
+  const name = newFolderName.value.trim()
+  const parentId = newFolderParent.value
+  creatingFolder.value = false
+  if (!name) {
+    folderConfirming = false
+    return
+  }
+  try {
+    await sessionsStore.createFolder(name, parentId)
+  } catch (err) {
+    toast(`Failed to create folder: ${(err as Error).message}`, 'error')
+  } finally {
+    folderConfirming = false
+  }
+}
+
+function cancelCreateFolder(): void {
+  creatingFolder.value = false
+}
+
 async function confirmCreate(): Promise<void> {
   if (confirming) return
   confirming = true
@@ -89,6 +148,15 @@ async function confirmCreate(): Promise<void> {
 
 function cancelCreate(): void {
   creating.value = false
+}
+
+/** Create a session inside a folder ("New session here"). */
+async function createSessionHere(folderId: string | null): Promise<void> {
+  try {
+    await sessionsStore.create(undefined, folderId)
+  } catch (err) {
+    toast(`Failed to create session: ${(err as Error).message}`, 'error')
+  }
 }
 
 function startRename(id: string, current: string): void {
@@ -125,8 +193,115 @@ async function removeSession(id: string, name: string): Promise<void> {
   }
 }
 
+/**
+ * Delete a folder: 3-choice confirm — Cancel · Keep sessions (unparent) ·
+ * Delete everything. Sessions inside are named in the message. The renderer
+ * ALSO pre-checks genStore.isBusy over the folder's descendants before even
+ * calling folderRemove (instant feedback; main's activeGens check remains
+ * authoritative — it throws and we toast).
+ */
+async function removeFolder(id: string): Promise<void> {
+  const folder = sessionsStore.folders.find((f) => f.id === id)
+  if (!folder) return
+  // Collect the folder + descendant folder ids, then the contained sessions.
+  const folderIds = new Set<string>([id])
+  const stack = [id]
+  while (stack.length) {
+    const cur = stack.pop() as string
+    for (const f of sessionsStore.folders) {
+      if (f.parentId === cur && !folderIds.has(f.id)) {
+        folderIds.add(f.id)
+        stack.push(f.id)
+      }
+    }
+  }
+  const contained = sessionsStore.sessions.filter((s) => s.folderId != null && folderIds.has(s.folderId))
+  // Busy pre-check: reject instantly when any contained session is generating.
+  if (contained.some((s) => genStore.isBusy(s.id))) {
+    toast('Stop the running generation before deleting', 'error')
+    return
+  }
+  const names = contained.map((s) => `"${s.name}"`).join(', ')
+  const message =
+    contained.length > 0
+      ? `Delete folder "${folder.name}" and its ${contained.length} session${contained.length === 1 ? '' : 's'} (${names})?`
+      : `Delete folder "${folder.name}"?`
+  const choice = await confirmChoice(message, {
+    cancelLabel: 'Cancel',
+    confirmLabel: 'Keep sessions',
+    confirm2Label: 'Delete everything'
+  })
+  if (choice === 'cancel') return
+  try {
+    await sessionsStore.removeFolder(id, choice === 'confirm' ? 'unparent' : 'delete')
+  } catch (err) {
+    // Main rejected (e.g. busy guard) — toast and leave the tree untouched.
+    toast(`Failed to delete folder: ${(err as Error).message}`, 'error')
+  }
+}
+
 function fmtDate(ts: number): string {
   return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+// ---------- context menu ----------
+
+function openContextMenu(e: MouseEvent, kind: 'session' | 'folder', id: string): void {
+  const items: ContextMenuItem[] = []
+  if (kind === 'folder') {
+    items.push({ label: 'New session here', action: () => void createSessionHere(id) })
+    items.push({ label: 'New subfolder', action: () => startCreateFolder(id) })
+    items.push({ label: 'Rename', action: () => emitFolderRename(id) })
+    items.push({ label: 'Move to…', action: () => (moveTo.value = { kind: 'folder', id }) })
+    items.push({ label: 'Delete', danger: true, action: () => void removeFolder(id) })
+  } else {
+    items.push({ label: 'Rename', action: () => startSessionRename(id) })
+    items.push({ label: 'Move to…', action: () => (moveTo.value = { kind: 'session', id }) })
+    items.push({ label: 'Delete', danger: true, action: () => void removeSessionById(id) })
+  }
+  ctx.value = { x: Math.min(e.clientX, window.innerWidth - 180), y: Math.min(e.clientY, window.innerHeight - items.length * 32 - 12), items }
+}
+
+/** Rename bridge: the root SessionTree watches a token; bumping it with the
+ *  folder id triggers its inline rename input (nested instances ignore it). */
+const treeRenameRequestToken = ref(0)
+const treeRenameRequestFolderId = ref<string | null>(null)
+function emitTreeRename(id: string): void {
+  treeRenameRequestFolderId.value = id
+  treeRenameRequestToken.value++
+}
+
+// ---------- drag & drop bridge (dragged folder id for invalid-target dimming) ----------
+
+function onTreeDragStart(kind: 'session' | 'folder', id: string): void {
+  draggingFolderId.value = kind === 'folder' ? id : null
+}
+function onTreeDragEnd(): void {
+  draggingFolderId.value = null
+}
+
+function startSessionRename(id: string): void {
+  const s = sessionsStore.sessions.find((x) => x.id === id)
+  if (s) startRename(s.id, s.name)
+}
+
+async function removeSessionById(id: string): Promise<void> {
+  const s = sessionsStore.sessions.find((x) => x.id === id)
+  if (s) await removeSession(s.id, s.name)
+}
+
+// ---------- move-to picker ----------
+
+async function onMoveToPick(folderId: string | null): Promise<void> {
+  const t = moveTo.value
+  moveTo.value = null
+  if (!t) return
+  try {
+    await sessionsStore.moveItem({ kind: t.kind, id: t.id, targetFolderId: folderId })
+    if (folderId) expanded.add(folderId)
+  } catch (err) {
+    toast(`Move failed: ${(err as Error).message}`, 'error')
+  }
 }
 </script>
 
@@ -164,6 +339,12 @@ function fmtDate(ts: number): string {
             </svg>
           </button>
         </div>
+        <button class="icon" title="New folder" @click="startCreateFolder(null)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+            <path d="M12 11v6M9 14h6" />
+          </svg>
+        </button>
         <button class="icon" title="New session" @click="startCreate()">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
             <path d="M12 5v14M5 12h14" />
@@ -186,53 +367,91 @@ function fmtDate(ts: number): string {
           </svg>
         </button>
       </div>
+      <div v-if="creatingFolder" class="new-session">
+        <input
+          ref="newFolderEl"
+          v-model="newFolderName"
+          class="rename-input"
+          placeholder="Folder name"
+          @click.stop
+          @keyup.enter="confirmCreateFolder()"
+          @blur="confirmCreateFolder()"
+        />
+        <button class="icon" title="Cancel" @click.stop="cancelCreateFolder()">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
       <ul class="session-list">
-        <li
-          v-for="s in filteredSessions"
-          :key="s.id"
-          class="session"
-          :class="{ active: s.id === sessionsStore.activeId }"
-          @click="onSelectSession(s.id)"
-        >
-          <template v-if="renamingId === s.id">
-            <input
-              ref="renameEl"
-              v-model="renameValue"
-              class="rename-input"
-              @click.stop
-              @keyup.enter="confirmRename()"
-              @blur="confirmRename()"
-            />
-          </template>
-          <template v-else>
-            <div class="session-name" @dblclick.stop="startRename(s.id, s.name)">{{ s.name }}</div>
-            <div class="session-meta faint">
-              <!-- Tiny busy badge while a generation runs in this session —
-                   visible even when the session is NOT the active one
-                   (plans/session-switch-busy-state.md). -->
-              <span v-if="genStore.gens[s.id]" class="gen-dot" title="Generating…"></span>
-              {{ fmtDate(s.updatedAt) }} · {{ s.messages.length }} msg
+        <!-- Search active: flat filtered list (folder structure hidden, DnD off). -->
+        <template v-if="searchNeedle">
+          <li
+            v-for="s in filteredSessions"
+            :key="s.id"
+            class="session"
+            :class="{ active: s.id === sessionsStore.activeId }"
+            @click="onSelectSession(s.id)"
+          >
+            <template v-if="renamingId === s.id">
+              <input
+                ref="renameEl"
+                v-model="renameValue"
+                class="rename-input"
+                @click.stop
+                @keyup.enter="confirmRename()"
+                @blur="confirmRename()"
+              />
+            </template>
+            <template v-else>
+              <div class="session-name" @dblclick.stop="startRename(s.id, s.name)">{{ s.name }}</div>
+              <div class="session-meta faint">
+                <span v-if="genStore.gens[s.id]" class="gen-dot" title="Generating…"></span>
+                {{ fmtDate(s.updatedAt) }} · {{ s.messages.length }} msg
+              </div>
+            </template>
+            <div class="session-actions" @click.stop>
+              <button class="icon" title="Rename" @click="startRename(s.id, s.name)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                </svg>
+              </button>
+              <button class="icon" title="Delete" @click="removeSession(s.id, s.name)">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14" />
+                </svg>
+              </button>
             </div>
-          </template>
-          <div class="session-actions" @click.stop>
-            <button class="icon" title="Rename" @click="startRename(s.id, s.name)">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-              </svg>
-            </button>
-            <button class="icon" title="Delete" @click="removeSession(s.id, s.name)">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M3 6h18M8 6V4h8v2m-9 0 1 14h8l1-14" />
-              </svg>
-            </button>
-          </div>
-        </li>
-        <li v-if="filteredSessions.length === 0 && sessionsStore.sessions.length > 0" class="empty muted">
-          No sessions match "{{ searchQuery }}".
-        </li>
-        <li v-else-if="sessionsStore.sessions.length === 0" class="empty muted">
-          No sessions yet. Create one to start.
-        </li>
+          </li>
+          <li v-if="filteredSessions.length === 0" class="empty muted">
+            No sessions match "{{ searchQuery }}".
+          </li>
+        </template>
+
+        <!-- Tree mode: recursive SessionTree at the top level. -->
+        <template v-else>
+          <SessionTree
+            :folder-id="null"
+            :depth="0"
+            :expanded="expanded"
+            :dnd-disabled="false"
+            :dragging-folder-id="draggingFolderId"
+            :rename-request-token="treeRenameRequestToken"
+            :rename-request-folder-id="treeRenameRequestFolderId"
+            @select-session="onSelectSession"
+            @rename-session="(id) => startRename(id, sessionsStore.sessions.find((s) => s.id === id)?.name ?? '')"
+            @delete-session="removeSessionById"
+            @context-menu="(args) => openContextMenu(args[0], args[1], args[2])"
+            @create-session-here="createSessionHere"
+            @delete-folder="removeFolder"
+            @create-subfolder="(id) => startCreateFolder(id)"
+            @drag-start="onTreeDragStart"
+            @drag-end="onTreeDragEnd"
+          />
+          <li v-if="treeEmpty" class="empty muted">
+            No sessions yet. Create one to start.
+          </li>
+        </template>
       </ul>
     </div>
 
@@ -260,6 +479,9 @@ function fmtDate(ts: number): string {
         </svg>
       </div>
     </footer>
+
+    <ContextMenu v-if="ctx" :x="ctx.x" :y="ctx.y" :items="ctx.items" @close="ctx = null" />
+    <MoveToPicker v-if="moveTo" :kind="moveTo.kind" :id="moveTo.id" @pick="onMoveToPick" @cancel="moveTo = null" />
   </aside>
 </template>
 
@@ -299,6 +521,7 @@ function fmtDate(ts: number): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 4px;
   padding: 10px 14px 6px;
   font-size: 12px;
   text-transform: uppercase;

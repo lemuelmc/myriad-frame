@@ -54,6 +54,7 @@ onBeforeUnmount(() => {
       <p class="confirm-message">{{ current.message }}</p>
       <div class="confirm-actions">
         <button class="cancel" @click="settleConfirm(false)">{{ current.cancelLabel ?? 'Cancel' }}</button>
+        <button v-if="current.confirm2Label" class="danger" @click="settleConfirm('cancel2')">{{ current.confirm2Label }}</button>
         <button ref="confirmBtn" class="primary" @click="settleConfirm(true)">{{ current.confirmLabel ?? 'OK' }}</button>
       </div>
     </div>
@@ -92,5 +93,8 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+.confirm-actions .danger {
+  color: var(--danger, #d33);
 }
 </style>
