@@ -15,7 +15,13 @@ export async function saveMediaFileAs(path: string): Promise<void> {
     if (saved) {
       const isVideo = /\.(mp4|avi|webm|mov)$/i.test(path)
       const isAudio = /\.(wav|mp3|ogg|oga|flac|aac|m4a|opus|wma|aiff|aif|amr|weba)$/i.test(path)
-      toast(isVideo ? 'Video saved' : isAudio ? 'Audio saved' : 'Image saved', 'ok', 5000, {
+      const isScore = /\.(abc)$/i.test(path)
+      const isSemantic = /\.json$/i.test(path)
+      toast(
+        isVideo ? 'Video saved' : isAudio ? 'Audio saved' : isScore ? 'Score saved' : isSemantic ? 'Semantic saved' : 'Image saved',
+        'ok',
+        5000,
+        {
         label: 'Open folder',
         run: () => {
           // A stale main/preload (app not restarted since the API was added)

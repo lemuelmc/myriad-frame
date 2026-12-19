@@ -971,17 +971,24 @@ export function registerIpc(): void {
     const win = BrowserWindow.getFocusedWindow?.() ?? BrowserWindow.getAllWindows()[0]
     // vid_gen outputs are Motion-JPEG .avi containers and generated music
     // artifacts are .wav — the save filter follows the file (the other
-    // containers cover other runtime builds).
+    // containers cover other runtime builds). Yue2 artifacts (.abc, .json)
+    // get their own filter.
     const isVideo = /\.(mp4|avi|webm|mov)$/i.test(imagePath)
     const isAudio = /\.(wav|mp3|ogg|oga|flac|aac|m4a|opus|wma|aiff|aif|amr|weba)$/i.test(imagePath)
+    const isScore = /\.(abc)$/i.test(imagePath)
+    const isSemantic = /\.json$/i.test(imagePath)
     const res = await dialog.showSaveDialog(win, {
-      title: isVideo ? 'Save Video' : isAudio ? 'Save Audio' : 'Save Image',
+      title: isVideo ? 'Save Video' : isAudio ? 'Save Audio' : isScore ? 'Save Score' : isSemantic ? 'Save Semantic' : 'Save Image',
       defaultPath: basename(imagePath),
       filters: isVideo
         ? [{ name: 'Videos', extensions: ['mp4', 'avi', 'webm', 'mov'] }]
         : isAudio
           ? [{ name: 'Audio', extensions: ['wav', 'mp3', 'ogg', 'oga', 'flac', 'aac', 'm4a', 'opus', 'wma', 'aiff', 'aif', 'amr', 'weba'] }]
-          : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+          : isScore
+            ? [{ name: 'ABC Score', extensions: ['abc'] }]
+            : isSemantic
+              ? [{ name: 'Semantic JSON', extensions: ['json'] }]
+              : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
       buttonLabel: 'Save'
     })
     if (res.canceled || res.filePath === '') return null
