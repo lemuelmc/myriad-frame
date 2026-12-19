@@ -774,10 +774,15 @@ export function validateHubConfig(cfg: unknown): string | undefined {
           if (typeof fo['file'] !== 'string' || fo['file'] === '') {
             return `repo.diffusion[${i}].catalog[${j}].items[${k}].file must be a non-empty string`
           }
+          // Optional: absent/null degrades to the primary slot at consumption
+          // time (hub.ts stamps 'diffusion-model'); when present it must be a
+          // member of the closed set buildArgs maps to real flags.
           const ua = fo['use_as']
           if (
-            typeof ua !== 'string' ||
-            !(['diffusion-model', 'high_noise_diffusion_model'] as string[]).includes(ua)
+            ua !== undefined &&
+            ua !== null &&
+            (typeof ua !== 'string' ||
+              !(['diffusion-model', 'high_noise_diffusion_model'] as string[]).includes(ua))
           ) {
             return `repo.diffusion[${i}].catalog[${j}].items[${k}].use_as must be "diffusion-model" or "high_noise_diffusion_model"`
           }
