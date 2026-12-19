@@ -219,10 +219,10 @@ function isRowTarget(key: string | null): boolean {
 
 <template>
   <div class="tree-level">
-    <!-- Folders at this level -->
+    <!-- Folders at this level; each expanded folder's nested level renders
+         immediately after its row so children stay under the right parent. -->
+    <template v-for="f in folders" :key="f.id">
     <div
-      v-for="f in folders"
-      :key="f.id"
       class="tree-row folder"
       :class="{ active: false, 'drop-target': isRowTarget(f.id), 'invalid-target': isInvalidFolderTarget(f.id) }"
       :style="{ paddingLeft: 8 + props.depth * 14 + 'px' }"
@@ -288,6 +288,29 @@ function isRowTarget(key: string | null): boolean {
       </template>
     </div>
 
+    <!-- Nested levels for expanded folders -->
+    <SessionTree
+      v-if="isExpanded(f.id)"
+      :folder-id="f.id"
+      :depth="props.depth + 1"
+      :expanded="props.expanded"
+      :dnd-disabled="props.dndDisabled"
+      :dragging-folder-id="props.draggingFolderId"
+      :rename-request-token="props.renameRequestToken"
+      :rename-request-folder-id="props.renameRequestFolderId"
+      @select-session="emit('selectSession', $event)"
+      @rename-session="emit('renameSession', $event)"
+      @delete-session="emit('deleteSession', $event)"
+      @context-menu="(args) => emit('contextMenu', args)"
+      @create-session-here="emit('createSessionHere', $event)"
+      @rename-folder="emit('renameFolder', $event)"
+      @delete-folder="emit('deleteFolder', $event)"
+      @create-subfolder="emit('createSubfolder', $event)"
+      @drag-start="(kind, id) => emit('dragStart', kind, id)"
+      @drag-end="emit('dragEnd')"
+    />
+    </template>
+
     <!-- Sessions at this level -->
     <div
       v-for="(s, idx) in sessions"
@@ -320,29 +343,6 @@ function isRowTarget(key: string | null): boolean {
         </button>
       </div>
     </div>
-
-    <!-- Nested levels for expanded folders -->
-    <SessionTree
-      v-for="f in folders.filter((x) => isExpanded(x.id))"
-      :key="'nested-' + f.id"
-      :folder-id="f.id"
-      :depth="props.depth + 1"
-      :expanded="props.expanded"
-      :dnd-disabled="props.dndDisabled"
-      :dragging-folder-id="props.draggingFolderId"
-      :rename-request-token="props.renameRequestToken"
-      :rename-request-folder-id="props.renameRequestFolderId"
-      @select-session="emit('selectSession', $event)"
-      @rename-session="emit('renameSession', $event)"
-      @delete-session="emit('deleteSession', $event)"
-      @context-menu="(args) => emit('contextMenu', args)"
-      @create-session-here="emit('createSessionHere', $event)"
-      @rename-folder="emit('renameFolder', $event)"
-      @delete-folder="emit('deleteFolder', $event)"
-      @create-subfolder="emit('createSubfolder', $event)"
-      @drag-start="(kind, id) => emit('dragStart', kind, id)"
-      @drag-end="emit('dragEnd')"
-    />
 
     <!-- Insertion indicator within this level (folders + sessions rows) -->
     <div
