@@ -3410,3 +3410,16 @@ export interface TokenImportResult {
   errors: string[]
   skipped: number
 }
+
+/**
+ * Result of a sessions:export operation (plans/session-export.md). The export
+ * writes a verbatim session.json, a files/ mirror of every referenced file
+ * under dataRoot(), and a manifest.json; `dir` is the created bundle folder,
+ * `copiedCount` the number of files copied into it (output-dir + referenced),
+ * and `manifestPath` the absolute path of the written manifest.
+ */
+export interface SessionExportResult {
+  dir: string
+  copiedCount: number
+  manifestPath: string
+}

@@ -48,6 +48,7 @@ import type {
   SamplingDefaults,
   MovePayload,
   Session,
+  SessionExportResult,
   SessionFolder,
   SessionInputs,
   Settings,
@@ -83,6 +84,7 @@ import { detectPlatform } from './services/platform'
 import { clearMask, saveMask } from './services/masks'
 import { saveResized } from './services/resize'
 import { createRuntimeService } from './services/runtime'
+import { createSessionExportService } from './services/session-export'
 import { createSessionsService } from './services/sessions'
 import { createSettingsService } from './services/settings'
 import { convertAudio, convertToMp4, ensureFfmpeg, extractFrames } from './services/ffmpeg'
@@ -148,6 +150,7 @@ const hub = createHubService()
 const models = createModelsService()
 const settings = createSettingsService()
 const sessions = createSessionsService()
+const sessionExport = createSessionExportService()
 const runtime = createRuntimeService()
 const sdcli = createSdCliService()
 /** in-flight audio generations: sessionId -> child handle + assistant message (D2, plans/audio-cpp-text-to-music.md) */
@@ -1329,6 +1332,28 @@ export function registerIpc(): void {
     'sessions:setInputs',
     (_e, id: string, patch: SessionInputs): Session => sessions.setInputs(id, patch)
   )
+
+  /**
+   * Session export (plans/session-export.md). Main-side busy guard mirrors
+   * the folder-remove precedent: BOTH activeGens and activeAudioGens are
+   * checked (separate maps so an image gen and a music gen never collide).
+   * In-flight upscale runs are NOT checked — an accepted gap (upscale
+   * registers in neither map nor genStore; a later re-export picks it up).
+   * Folder picker follows the showOpenDialog(win, …) precedent; cancel
+   * returns null (silent no-op — the renderer checks for null).
+   */
+  ipcMain.handle('sessions:export', async (_e, id: string): Promise<SessionExportResult | null> => {
+    if (activeGens.has(id) || activeAudioGens.has(id)) {
+      throw new Error('Wait for the current generation to finish')
+    }
+    const win = BrowserWindow.getFocusedWindow?.() ?? BrowserWindow.getAllWindows()[0]
+    const res = await dialog.showOpenDialog(win, {
+      title: 'Export session to folder',
+      properties: ['openDirectory']
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    return sessionExport.exportSession(id, res.filePaths[0])
+  })
 
   // ---------- session folders (plans/session-folders.md) ----------
   ipcMain.handle('sessions:foldersList', (): SessionFolder[] => sessions.foldersList())

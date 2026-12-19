@@ -36,11 +36,16 @@ const props = defineProps<{
   renameRequestToken: number
   /** The folder id to start renaming when renameRequestToken changes. */
   renameRequestFolderId: string | null
+  /** Increment to trigger the inline session rename for sessionRenameRequestId
+   *  (from the Sidebar context menu; every instance checks its own level —
+   *  only the one holding the session responds). */
+  sessionRenameRequestToken: number
+  /** The session id to start renaming when sessionRenameRequestToken changes. */
+  sessionRenameRequestId: string | null
 }>()
 
 const emit = defineEmits<{
   selectSession: [id: string]
-  renameSession: [id: string]
   deleteSession: [id: string]
   contextMenu: [args: [e: MouseEvent, kind: 'session' | 'folder', id: string]]
   createSessionHere: [folderId: string | null]
@@ -54,10 +59,14 @@ const emit = defineEmits<{
 const sessionsStore = useSessionsStore()
 const genStore = useGenerationStore()
 
-// ---- local rename state (folder rows; session rename reuses the parent's) ----
+// ---- local rename state (folder + session rows) ----
 const renamingFolderId = ref<string | null>(null)
 const renameFolderValue = ref('')
 const renameFolderEl = ref<HTMLInputElement | null>(null)
+
+const renamingSessionId = ref<string | null>(null)
+const renameSessionValue = ref('')
+const renameSessionEl = ref<HTMLInputElement | null>(null)
 
 const children = computed(() => sessionsStore.childrenOf(props.folderId))
 const folders = computed(() => sessionsStore.sortedFolders(props.folderId))
@@ -90,6 +99,28 @@ async function confirmFolderRename(): Promise<void> {
     await sessionsStore.renameFolder(id, name)
   } catch (err) {
     toast(`Failed to rename folder: ${(err as Error).message}`, 'error')
+  }
+}
+
+function startSessionRename(s: Session): void {
+  renamingSessionId.value = s.id
+  renameSessionValue.value = s.name
+  // Focus after render.
+  setTimeout(() => {
+    renameSessionEl.value?.focus()
+    renameSessionEl.value?.select()
+  }, 0)
+}
+async function confirmSessionRename(): Promise<void> {
+  const id = renamingSessionId.value
+  renamingSessionId.value = null
+  if (!id) return
+  const name = renameSessionValue.value.trim()
+  if (!name) return
+  try {
+    await sessionsStore.rename(id, name)
+  } catch (err) {
+    toast(`Failed to rename session: ${(err as Error).message}`, 'error')
   }
 }
 
@@ -212,6 +243,18 @@ watch(
   }
 )
 
+// Any instance: the Sidebar asks for an inline session rename by bumping the
+// request token; the instance whose level holds the session responds.
+watch(
+  () => props.sessionRenameRequestToken,
+  () => {
+    const id = props.sessionRenameRequestId
+    if (!id) return
+    const s = sessions.value.find((x) => x.id === id)
+    if (s) startSessionRename(s)
+  }
+)
+
 function isRowTarget(key: string | null): boolean {
   return dropTarget.value === (key ?? '__root__')
 }
@@ -298,8 +341,9 @@ function isRowTarget(key: string | null): boolean {
       :dragging-folder-id="props.draggingFolderId"
       :rename-request-token="props.renameRequestToken"
       :rename-request-folder-id="props.renameRequestFolderId"
+      :session-rename-request-token="props.sessionRenameRequestToken"
+      :session-rename-request-id="props.sessionRenameRequestId"
       @select-session="emit('selectSession', $event)"
-      @rename-session="emit('renameSession', $event)"
       @delete-session="emit('deleteSession', $event)"
       @context-menu="(args) => emit('contextMenu', args)"
       @create-session-here="emit('createSessionHere', $event)"
@@ -318,20 +362,32 @@ function isRowTarget(key: string | null): boolean {
       class="tree-row session-row"
       :class="{ active: s.id === sessionsStore.activeId, 'drop-target': isRowTarget(props.folderId) && dropIndex === idx }"
       :style="{ paddingLeft: 8 + props.depth * 14 + 'px' }"
-      :draggable="!props.dndDisabled"
+      :draggable="!props.dndDisabled && renamingSessionId !== s.id"
       @dragstart="onDragStart($event, 'session', s.id)"
       @dragend="onDragEnd()"
       @click="emit('selectSession', s.id)"
-      @dblclick.stop="emit('renameSession', s.id)"
+      @dblclick.stop="startSessionRename(s)"
       @contextmenu.prevent="emit('contextMenu', [$event, 'session', s.id])"
     >
-      <div class="session-name">{{ s.name }}</div>
-      <div class="session-meta faint">
-        <span v-if="genStore.gens[s.id]" class="gen-dot" title="Generating…"></span>
-        {{ fmtDate(s.updatedAt) }} · {{ s.messages.length }} msg
-      </div>
+      <template v-if="renamingSessionId === s.id">
+        <input
+          ref="renameSessionEl"
+          v-model="renameSessionValue"
+          class="rename-input"
+          @click.stop
+          @keyup.enter="confirmSessionRename()"
+          @blur="confirmSessionRename()"
+        />
+      </template>
+      <template v-else>
+        <div class="session-name">{{ s.name }}</div>
+        <div class="session-meta faint">
+          <span v-if="genStore.gens[s.id]" class="gen-dot" title="Generating…"></span>
+          {{ fmtDate(s.updatedAt) }} · {{ s.messages.length }} msg
+        </div>
+      </template>
       <div class="session-actions" @click.stop>
-        <button class="icon" title="Rename" @click="emit('renameSession', s.id)">
+        <button class="icon" title="Rename" @click="startSessionRename(s)">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
           </svg>

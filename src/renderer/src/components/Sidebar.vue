@@ -257,6 +257,7 @@ function openContextMenu(e: MouseEvent, kind: 'session' | 'folder', id: string):
   } else {
     items.push({ label: 'Rename', action: () => startSessionRename(id) })
     items.push({ label: 'Move to…', action: () => (moveTo.value = { kind: 'session', id }) })
+    items.push({ label: 'Export…', action: () => void exportSessionById(id) })
     items.push({ label: 'Delete', danger: true, action: () => void removeSessionById(id) })
   }
   ctx.value = { x: Math.min(e.clientX, window.innerWidth - 180), y: Math.min(e.clientY, window.innerHeight - items.length * 32 - 12), items }
@@ -271,6 +272,15 @@ function emitTreeRename(id: string): void {
   treeRenameRequestToken.value++
 }
 
+/** Session rename bridge: same pattern as the folder one; every tree level
+ *  checks its own sessions, so the holder of the id responds. */
+const sessionRenameRequestToken = ref(0)
+const sessionRenameRequestId = ref<string | null>(null)
+function emitSessionRename(id: string): void {
+  sessionRenameRequestId.value = id
+  sessionRenameRequestToken.value++
+}
+
 // ---------- drag & drop bridge (dragged folder id for invalid-target dimming) ----------
 
 function onTreeDragStart(kind: 'session' | 'folder', id: string): void {
@@ -281,13 +291,38 @@ function onTreeDragEnd(): void {
 }
 
 function startSessionRename(id: string): void {
-  const s = sessionsStore.sessions.find((x) => x.id === id)
-  if (s) startRename(s.id, s.name)
+  // Tree mode: ask the tree to render the inline input. Search mode keeps its
+  // own flat-list inline rename (startRename).
+  if (searchNeedle.value) {
+    const s = sessionsStore.sessions.find((x) => x.id === id)
+    if (s) startRename(s.id, s.name)
+    return
+  }
+  emitSessionRename(id)
 }
 
 async function removeSessionById(id: string): Promise<void> {
   const s = sessionsStore.sessions.find((x) => x.id === id)
   if (s) await removeSession(s.id, s.name)
+}
+
+/**
+ * Export a session bundle (plans/session-export.md). The renderer pre-checks
+ * genStore.isBusy for instant feedback (mirrors the folder-delete precedent);
+ * main's activeGens/activeAudioGens check is authoritative. Cancel = silent
+ * no-op (main returns null).
+ */
+async function exportSessionById(id: string): Promise<void> {
+  if (genStore.isBusy(id)) {
+    toast('Wait for the current generation to finish', 'error')
+    return
+  }
+  try {
+    const result = await window.api.sessionsExport(id)
+    if (result) toast(`Exported to ${result.dir}`)
+  } catch (err) {
+    toast(`Failed to export session: ${(err as Error).message}`, 'error')
+  }
 }
 
 // ---------- move-to picker ----------
@@ -438,8 +473,9 @@ async function onMoveToPick(folderId: string | null): Promise<void> {
             :dragging-folder-id="draggingFolderId"
             :rename-request-token="treeRenameRequestToken"
             :rename-request-folder-id="treeRenameRequestFolderId"
+            :session-rename-request-token="sessionRenameRequestToken"
+            :session-rename-request-id="sessionRenameRequestId"
             @select-session="onSelectSession"
-            @rename-session="(id) => startRename(id, sessionsStore.sessions.find((s) => s.id === id)?.name ?? '')"
             @delete-session="removeSessionById"
             @context-menu="(args) => openContextMenu(args[0], args[1], args[2])"
             @create-session-here="createSessionHere"

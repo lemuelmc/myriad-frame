@@ -43,6 +43,7 @@ import type {
   RuntimeVersionInfo,
   MovePayload,
   Session,
+  SessionExportResult,
   SessionFolder,
   SessionInputs,
   Settings,
@@ -242,6 +243,9 @@ const api = {
     ipcRenderer.invoke('sessions:removeMessage', id, messageId),
   sessionsSetInputs: (id: string, patch: SessionInputs): Promise<Session> =>
     ipcRenderer.invoke('sessions:setInputs', id, patch),
+  /** Export a session bundle; null = the user cancelled the folder picker. */
+  sessionsExport: (sessionId: string): Promise<SessionExportResult | null> =>
+    ipcRenderer.invoke('sessions:export', sessionId),
 
   // session folders (plans/session-folders.md)
   sessionsFoldersList: (): Promise<SessionFolder[]> => ipcRenderer.invoke('sessions:foldersList'),
