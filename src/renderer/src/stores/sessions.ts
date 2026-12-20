@@ -184,7 +184,14 @@ export const useSessionsStore = defineStore('sessions', {
      */
     async setInputs(id: string, patch: SessionInputs) {
       if (!this.sessions.some((x) => x.id === id)) return
-      const s = await window.api.sessionsSetInputs(id, patch)
+      // JSON round-trip: callers may pass reactive-derived snapshots (Pinia
+      // proxies — e.g. copyAndApply restores g.sessionInputs straight off a
+      // store message) which fail ipcRenderer.invoke's structured clone with
+      // "An object could not be cloned" (same precedent as moveItem / the
+      // music-sampling save). JSON also drops undefined-valued keys, which
+      // matches the main-process merge semantics (absent key keeps previous).
+      const plain = JSON.parse(JSON.stringify(patch)) as SessionInputs
+      const s = await window.api.sessionsSetInputs(id, plain)
       const i = this.sessions.findIndex((x) => x.id === s.id)
       if (i >= 0) this.sessions[i] = s
     },
