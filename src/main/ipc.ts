@@ -1039,8 +1039,14 @@ export function registerIpc(): void {
   ipcMain.handle(
     'app:extractFrame',
     async (_e, videoPath: string, timeSeconds: number): Promise<string | null> => {
-      if (!existsSync(videoPath)) return null
-      if (!Number.isFinite(timeSeconds) || timeSeconds < 0) return null
+      if (!existsSync(videoPath)) {
+        log.warn(`[app:extractFrame] video does not exist: ${videoPath}`)
+        return null
+      }
+      if (!Number.isFinite(timeSeconds) || timeSeconds < 0) {
+        log.warn(`[app:extractFrame] invalid time ${timeSeconds} for ${videoPath}`)
+        return null
+      }
       try {
         const framesDir = join(dataRoot(), 'media', 'frames')
         mkdirSync(framesDir, { recursive: true })
@@ -1061,6 +1067,13 @@ export function registerIpc(): void {
           n += 1
         }
         await extractFrameAt(videoPath, timeSeconds, outPath)
+        // Defense-in-depth: verify the PNG actually landed before handing the
+        // path back — a 0-byte or missing file would surface as "empty media"
+        // downstream (attach / save).
+        if (!existsSync(outPath)) {
+          log.warn(`[app:extractFrame] extraction reported success but ${outPath} is missing`)
+          return null
+        }
         return outPath
       } catch (err) {
         log.warn(`[app] extractFrame failed for ${videoPath}: ${err instanceof Error ? err.message : String(err)}`)

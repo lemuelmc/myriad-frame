@@ -4481,6 +4481,8 @@ function fmtBytes(n: number): string {
     <FrameExtractDialog
       v-if="frameExtractPath"
       :path="frameExtractPath"
+      :allow-input="inputsEnabled"
+      :allow-reference="refsEnabled"
       @close="frameExtractPath = ''"
     />
     <SessionSamplingDialog

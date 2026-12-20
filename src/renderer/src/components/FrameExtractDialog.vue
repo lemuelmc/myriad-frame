@@ -9,7 +9,11 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { toast } from '../toast'
 import { useGeneratedImageAs } from '../composerImageActions'
 
-const props = defineProps<{ path: string }>()
+const props = defineProps<{
+  path: string
+  allowInput?: boolean
+  allowReference?: boolean
+}>()
 const emit = defineEmits<{ close: [] }>()
 
 // Streamable containers (mp4/webm/mov) play inline through the media:// URL
@@ -102,47 +106,91 @@ function stepFrame(delta: number): void {
 }
 
 // ---------- extract ----------
-async function extract(): Promise<void> {
+// Extract to data/media/frames/ (for input/reference modes)
+async function extractToFramesDir(): Promise<string | null> {
+  if (extracting.value || duration.value <= 0) return null
+  extracting.value = true
+  try {
+    const t = isStreamable && videoEl.value ? videoEl.value.currentTime : currentTime.value
+    const saved = await window.api.extractFrame(props.path, t)
+    if (!saved) {
+      toast('Frame extraction failed — details in Settings → Logs', 'error', 6000)
+      return null
+    }
+    return saved
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 'error', 6000)
+    return null
+  } finally {
+    extracting.value = false
+  }
+}
+
+// Extract as… (native save dialog)
+async function extractAsSave(): Promise<void> {
   if (extracting.value || duration.value <= 0) return
   extracting.value = true
   try {
-    // Read the frame time from the SAME source as the preview — videoEl.currentTime
-    // for streamable, the slider's seconds value for avi (never re-read the video
-    // element after it unmounts).
     const t = isStreamable && videoEl.value ? videoEl.value.currentTime : currentTime.value
-    const saved = await window.api.extractFrame(props.path, t)
-    if (saved) {
-      toast('Frame saved', 'ok', 5000, {
-        label: 'Open folder',
-        run: () => {
-          if (typeof window.api.showInFolder !== 'function') {
-            toast('Restart the app to enable "Open folder"', 'error', 6000)
-            return
-          }
-          window.api
-            .showInFolder(saved)
-            .then((ok) => {
-              if (!ok) toast('File no longer exists', 'error')
-            })
-            .catch((err) => {
-              toast(`Could not open folder: ${err instanceof Error ? err.message : String(err)}`, 'error', 6000)
-            })
-        }
-      })
-      toast('Frame extracted', 'ok', 5000, {
-        label: 'Use as input',
-        run: () => {
-          useGeneratedImageAs(saved, 'input')
-        }
-      })
-      emit('close')
-    } else {
+    // First extract to the frames dir, then use saveMediaFile to let the user choose
+    const tempPath = await window.api.extractFrame(props.path, t)
+    if (!tempPath) {
       toast('Frame extraction failed — details in Settings → Logs', 'error', 6000)
+      return
     }
+    const saved = await window.api.saveMediaFile(tempPath)
+    if (!saved) {
+      // User canceled the save dialog — stay open, no toast needed.
+      return
+    }
+    toast('Frame saved', 'ok', 5000, {
+      label: 'Open folder',
+      run: () => {
+        if (typeof window.api.showInFolder !== 'function') {
+          toast('Restart the app to enable "Open folder"', 'error', 6000)
+          return
+        }
+        window.api
+          .showInFolder(saved)
+          .then((ok) => {
+            if (!ok) toast('File no longer exists', 'error')
+          })
+          .catch((err) => {
+            toast(`Could not open folder: ${err instanceof Error ? err.message : String(err)}`, 'error', 6000)
+          })
+      }
+    })
+    emit('close')
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), 'error', 6000)
   } finally {
     extracting.value = false
+  }
+}
+
+// Extract as input — close the dialog FIRST so the confirm dialog ("Edit" /
+// "Add as-is") and the resize editor get an unobstructed backdrop; awaiting
+// the attach flow then keeps `extracting` set until it settles.
+async function extractAsInput(): Promise<void> {
+  const saved = await extractToFramesDir()
+  if (!saved) return
+  emit('close')
+  try {
+    await useGeneratedImageAs(saved, 'input')
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 'error', 6000)
+  }
+}
+
+// Extract as reference — same close-first ordering as extractAsInput().
+async function extractAsReference(): Promise<void> {
+  const saved = await extractToFramesDir()
+  if (!saved) return
+  emit('close')
+  try {
+    await useGeneratedImageAs(saved, 'reference')
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), 'error', 6000)
   }
 }
 
@@ -233,9 +281,9 @@ onBeforeUnmount(() => {
 
       <footer class="dialog-footer">
         <button @click="emit('close')">Cancel</button>
-        <button class="primary" :disabled="extracting || duration <= 0" @click="extract">
-          {{ extracting ? 'Extracting…' : 'Extract' }}
-        </button>
+        <button :disabled="extracting || duration <= 0" @click="extractAsSave">Extract as…</button>
+        <button v-if="props.allowInput" :disabled="extracting || duration <= 0" @click="extractAsInput">Extract as input</button>
+        <button v-if="props.allowReference" :disabled="extracting || duration <= 0" @click="extractAsReference">Extract as reference</button>
       </footer>
     </div>
   </div>

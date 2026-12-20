@@ -333,13 +333,16 @@ export async function extractFrameAt(videoPath: string, timeSeconds: number, out
     const quoteArg = (a: string): string =>
       /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
     console.log(`[ffmpeg] ${[binary, ...[
-      '-y', '-ss', timeSeconds.toFixed(3), '-i', videoPath, '-frames:v', '1', outPath
+      '-y', '-ss', timeSeconds.toFixed(1), '-i', videoPath, '-frames:v', '1', outPath
     ].map(quoteArg)].join(' ')}`)
   }
   await new Promise<void>((resolve, reject) => {
+    // For single-frame extraction from H.264, using -ss before -i is the standard
+    // fast-seek approach. We round to 1 decimal place to avoid edge cases where
+    // high-precision seeks land on non-decodable frames.
     const child = spawn(binary, [
       '-y',
-      '-ss', timeSeconds.toFixed(3),
+      '-ss', timeSeconds.toFixed(1),
       '-i', videoPath,
       '-frames:v', '1',
       outPath
