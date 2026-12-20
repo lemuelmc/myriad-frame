@@ -87,7 +87,7 @@ import { createRuntimeService } from './services/runtime'
 import { createSessionExportService } from './services/session-export'
 import { createSessionsService } from './services/sessions'
 import { createSettingsService } from './services/settings'
-import { convertAudio, convertToMp4, ensureFfmpeg, extractFrames } from './services/ffmpeg'
+import { convertAudio, convertToMp4, ensureFfmpeg, extractFrames, extractFrameAt, probeVideoMeta, extractFramePreview } from './services/ffmpeg'
 import { defaultModelInstalled, enhancePrompt, stopActiveEnhance } from './services/llm'
 import { ensureLlmRuntime, llmStatus } from './services/llm-runtime'
 import {
@@ -1024,6 +1024,81 @@ export function registerIpc(): void {
           outputDir
         )
       } catch {
+        return null
+      }
+    }
+  )
+
+  // Extract a single frame from a generated video as PNG under the persistent
+  // data/media/frames/ tree (plans/video-frame-extraction.md). The frames dir
+  // is created lazily (same pattern as resize.ts — data/media/ is NOT in
+  // initDataDirs()). The filename carries a millisecond-precision timestamp
+  // plus the frame time for human traceability; a collision appends -2, -3, …
+  // before the extension. Returns the absolute PNG path, or null when the
+  // source is missing or extraction fails (the renderer toasts the error).
+  ipcMain.handle(
+    'app:extractFrame',
+    async (_e, videoPath: string, timeSeconds: number): Promise<string | null> => {
+      if (!existsSync(videoPath)) return null
+      if (!Number.isFinite(timeSeconds) || timeSeconds < 0) return null
+      try {
+        const framesDir = join(dataRoot(), 'media', 'frames')
+        mkdirSync(framesDir, { recursive: true })
+        const base = basename(videoPath).replace(/\.[^.]+$/, '')
+        // <video-basename>-<YYYYMMDD-HHMMSS>-t<seconds with ms>.png
+        const now = new Date()
+        const pad = (n: number, w = 2): string => String(n).padStart(w, '0')
+        const stamp =
+          `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}` +
+          `-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+        const tSec = timeSeconds.toFixed(3).replace('.', 'p')
+        let outPath = join(framesDir, `${base}-${stamp}-t${tSec}.png`)
+        // Collision: never overwrite — append -2, -3, … until fresh (the same
+        // pattern convertAudio uses).
+        let n = 1
+        while (existsSync(outPath)) {
+          outPath = join(framesDir, `${base}-${stamp}-t${tSec}-${n + 1}.png`)
+          n += 1
+        }
+        await extractFrameAt(videoPath, timeSeconds, outPath)
+        return outPath
+      } catch (err) {
+        log.warn(`[app] extractFrame failed for ${videoPath}: ${err instanceof Error ? err.message : String(err)}`)
+        return null
+      }
+    }
+  )
+
+  // Extract a downscaled JPEG preview frame (data URL) at time t — the avi
+  // scrub preview (the streamable branch scrubs the native <video> element
+  // instead, no IPC round-trips). Returns the data URL, or null when the
+  // source is missing / extraction fails.
+  ipcMain.handle(
+    'app:extractFramePreview',
+    async (_e, videoPath: string, timeSeconds: number): Promise<string | null> => {
+      if (!existsSync(videoPath)) return null
+      if (!Number.isFinite(timeSeconds) || timeSeconds < 0) return null
+      try {
+        return await extractFramePreview(videoPath, timeSeconds)
+      } catch (err) {
+        log.warn(`[app] extractFramePreview failed for ${videoPath}: ${err instanceof Error ? err.message : String(err)}`)
+        return null
+      }
+    }
+  )
+
+  // Probe video metadata ({ durationSec, fps? }) for the avi slider bounds +
+  // frame stepping (the streamable branch reads duration natively from the
+  // <video> element's loadedmetadata). Returns null on missing source / probe
+  // failure.
+  ipcMain.handle(
+    'app:probeVideo',
+    async (_e, videoPath: string): Promise<{ durationSec: number; fps?: number } | null> => {
+      if (!existsSync(videoPath)) return null
+      try {
+        return await probeVideoMeta(videoPath)
+      } catch (err) {
+        log.warn(`[app] probeVideo failed for ${videoPath}: ${err instanceof Error ? err.message : String(err)}`)
         return null
       }
     }

@@ -111,6 +111,28 @@ const api = {
     outputDir?: string
   ): Promise<string | null> =>
     ipcRenderer.invoke('app:convertAudio', p, format, bitrateKbps, outputDir),
+  /**
+   * Extract a single frame from a generated video at `timeSeconds` as a PNG
+   * under data/media/frames/ (plans/video-frame-extraction.md). Resolves the
+   * absolute written path, or null when the source is missing / extraction
+   * fails (the renderer toasts the error).
+   */
+  extractFrame: (p: string, timeSeconds: number): Promise<string | null> =>
+    ipcRenderer.invoke('app:extractFrame', p, timeSeconds),
+  /**
+   * Extract a downscaled JPEG preview frame (data URL) at `timeSeconds` —
+   * the avi scrub preview (the streamable branch scrubs the native <video>
+   * element instead). Resolves the data URL, or null on failure.
+   */
+  extractFramePreview: (p: string, timeSeconds: number): Promise<string | null> =>
+    ipcRenderer.invoke('app:extractFramePreview', p, timeSeconds),
+  /**
+   * Probe video metadata ({ durationSec, fps? }) for the avi slider bounds +
+   * frame stepping (the streamable branch reads duration natively from the
+   * <video> element). Resolves null on missing source / probe failure.
+   */
+  probeVideo: (p: string): Promise<{ durationSec: number; fps?: number } | null> =>
+    ipcRenderer.invoke('app:probeVideo', p),
   /** Reveal the file in the OS file manager (selects the file). */
   showInFolder: (p: string): Promise<boolean> => ipcRenderer.invoke('app:showInFolder', p),
   /** Open the file with the OS default application (e.g. the .avi video player). */

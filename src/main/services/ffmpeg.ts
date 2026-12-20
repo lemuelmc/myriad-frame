@@ -320,6 +320,124 @@ const FORMAT_EXT: Record<AudioFormat, string> = {
 }
 
 /**
+ * Extract a single frame from a video as PNG using the bundled ffmpeg.
+ * `-ss` before `-i` is fast-seek (lands on nearest decodable frame — fine
+ * for a UI preview); `-frames:v 1` grabs one frame only. `-y` since the
+ * output path is fresh. Mirrors the extractFrames() spawn/stderr-tail
+ * pattern.
+ */
+export async function extractFrameAt(videoPath: string, timeSeconds: number, outPath: string): Promise<void> {
+  const binary = await ensureFfmpeg()
+  // Debug aid (same pattern as convertToMp4)
+  if (createSettingsService().get().debug) {
+    const quoteArg = (a: string): string =>
+      /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+    console.log(`[ffmpeg] ${[binary, ...[
+      '-y', '-ss', timeSeconds.toFixed(3), '-i', videoPath, '-frames:v', '1', outPath
+    ].map(quoteArg)].join(' ')}`)
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(binary, [
+      '-y',
+      '-ss', timeSeconds.toFixed(3),
+      '-i', videoPath,
+      '-frames:v', '1',
+      outPath
+    ], { windowsHide: true })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000)
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`ffmpeg frame extraction failed (exit ${code}): ${stderr.slice(-500).trim()}`))
+    })
+  })
+}
+
+/**
+ * Probe video metadata (duration + optional fps) using `ffmpeg -i`.
+ * Parses the `Duration: 00:00:05.00` and the `25 fps` / `25 tbr` stream
+ * line from stderr — both are stable ffmpeg formats. Returns `{ durationSec, fps? }`.
+ */
+export async function probeVideoMeta(videoPath: string): Promise<{ durationSec: number; fps?: number }> {
+  const binary = await ensureFfmpeg()
+  if (createSettingsService().get().debug) {
+    const quoteArg = (a: string): string =>
+      /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+    console.log(`[ffmpeg] ${[binary, ...['-i', videoPath].map(quoteArg)].join(' ')}`)
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, ['-i', videoPath], { windowsHide: true })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000)
+    })
+    child.on('error', reject)
+    child.on('close', () => {
+      // ffmpeg -i exits 1 (no output specified) — that's expected; parse stderr.
+      const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/)
+      if (!durMatch) {
+        reject(new Error(`Could not parse duration from ffmpeg stderr: ${stderr.slice(-300).trim()}`))
+        return
+      }
+      const hours = parseInt(durMatch[1], 10)
+      const minutes = parseInt(durMatch[2], 10)
+      const seconds = parseFloat(durMatch[3])
+      const durationSec = hours * 3600 + minutes * 60 + seconds
+      // fps is optional — look for `25 fps` or `25 tbr` in the stream line.
+      const fpsMatch = stderr.match(/(\d+(?:\.\d+)?)\s+(?:fps|tbr)/)
+      const fps = fpsMatch ? parseFloat(fpsMatch[1]) : undefined
+      resolve({ durationSec, fps })
+    })
+  })
+}
+
+/**
+ * Extract a downscaled JPEG preview frame at time `t` as a data URL (for
+ * the avi scrub preview). `-vf scale=480:-2` keeps the JPEG small so
+ * rapid slider moves stay cheap. Returns a `data:image/jpeg;base64,…` URL.
+ */
+export async function extractFramePreview(videoPath: string, timeSeconds: number): Promise<string> {
+  const binary = await ensureFfmpeg()
+  if (createSettingsService().get().debug) {
+    const quoteArg = (a: string): string =>
+      /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+    console.log(`[ffmpeg] ${[binary, ...[
+      '-ss', timeSeconds.toFixed(3), '-i', videoPath, '-frames:v', '1', '-vf', 'scale=480:-2', '-f', 'image2', '-'
+    ].map(quoteArg)].join(' ')}`)
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, [
+      '-ss', timeSeconds.toFixed(3),
+      '-i', videoPath,
+      '-frames:v', '1',
+      '-vf', 'scale=480:-2',
+      '-f', 'image2',
+      '-'
+    ], { windowsHide: true })
+    let stdoutBuf = Buffer.alloc(0)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf = Buffer.concat([stdoutBuf, chunk])
+    })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000)
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code === 0 && stdoutBuf.length > 0) {
+        const b64 = stdoutBuf.toString('base64')
+        resolve(`data:image/jpeg;base64,${b64}`)
+      } else {
+        reject(new Error(`ffmpeg preview extraction failed (exit ${code}): ${stderr.slice(-500).trim()}`))
+      }
+    })
+  })
+}
+
+/**
  * Convert a generated `.wav` to MP3 / FLAC / OGG / M4A with the bundled
  * ffmpeg (plans/save-audio-as-format.md). The converted file is written
  * NEXT TO the source (same directory, `.wav` extension replaced) unless

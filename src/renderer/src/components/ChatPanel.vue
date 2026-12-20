@@ -73,6 +73,7 @@ import PaintDialog from './PaintDialog.vue'
 import AdetailerDialog from './AdetailerDialog.vue'
 import IpAdapterDialog from './IpAdapterDialog.vue'
 import ControlNetDialog from './ControlNetDialog.vue'
+import FrameExtractDialog from './FrameExtractDialog.vue'
 import logoTiny from '../../../assets/logo-square-tiny.png'
 import {
   registerComposerAttach,
@@ -461,6 +462,14 @@ const convertingAudio = ref(false)
 function openAudioSaveDialog(path: string): void {
   if (convertingAudio.value) return
   audioSavePath.value = path
+}
+
+// Video frame extraction dialog state (plans/video-frame-extraction.md): the
+// path of the video the dialog is open for ('' = closed).
+const frameExtractPath = ref('')
+
+function openFrameExtractDialog(path: string): void {
+  frameExtractPath.value = path
 }
 
 async function onConvertAudio(
@@ -3659,6 +3668,22 @@ function fmtBytes(n: number): string {
                     <path d="m10 9 5 3-5 3z" />
                   </svg>
                 </button>
+                <!-- Extract a still frame from any generated video output
+                     (mp4/webm/mov streamable or MJPEG .avi) — ungated by model
+                     config (extraction is model-agnostic). -->
+                <button
+                  v-if="isVideoFile(m.image.path)"
+                  class="icon extract-frame"
+                  title="Extract frame…"
+                  aria-label="Extract frame"
+                  @click="openFrameExtractDialog(m.image.path)"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="2" y="4" width="20" height="16" rx="2" />
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M12 8V4" />
+                  </svg>
+                </button>
               </div>
             </div>
             <!-- Yue2 artifact rows (D9 / Risk 9): score.abc / semantic.json
@@ -4452,6 +4477,11 @@ function fmtBytes(n: number): string {
       :path="audioSavePath"
       @convert="onConvertAudio"
       @close="audioSavePath = ''"
+    />
+    <FrameExtractDialog
+      v-if="frameExtractPath"
+      :path="frameExtractPath"
+      @close="frameExtractPath = ''"
     />
     <SessionSamplingDialog
       v-if="samplingOpen"
