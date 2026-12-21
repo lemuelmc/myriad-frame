@@ -1848,11 +1848,11 @@ watch(
 
 /**
  * Attach the picked paths to a composer channel. Shared tail of addRefs /
- * addInputs: the cap checks and dedupe run over the FINAL paths (after the
- * optional resize/crop pass), so a processed file — always a fresh unique
- * path — still lands under the same channel caps.
+ * addInputs / addEndImage: the cap checks and dedupe run over the FINAL paths
+ * (after the optional resize/crop pass), so a processed file — always a fresh
+ * unique path — still lands under the same channel caps.
  */
-function attachPicked(paths: string[], channel: 'reference' | 'input'): void {
+function attachPicked(paths: string[], channel: 'reference' | 'input' | 'end'): void {
   for (const p of paths) {
     if (channel === 'reference') {
       if (refImages.value.length >= maxRef.value) {
@@ -1860,6 +1860,14 @@ function attachPicked(paths: string[], channel: 'reference' | 'input'): void {
         break
       }
       if (!refImages.value.includes(p)) refImages.value.push(p)
+    } else if (channel === 'end') {
+      // End image (--end-img, FLF2V): single-valued channel (max 1), so only
+      // the first path lands; a duplicate is a no-op.
+      if (endImagePath.value) {
+        toast('End image already set — remove it first', 'warning')
+        break
+      }
+      endImagePath.value = p
     } else {
       if (inputImages.value.length >= maxInput.value) {
         toast(`Maximum of ${maxInput.value} input images`, 'error')
@@ -1882,7 +1890,7 @@ const isVideoFile = (p: string) => /\.(mp4|webm|mov|avi)$/i.test(p)
  * the editor processes the queue one-by-one and resolves with the final path
  * list (null = canceled → attach nothing).
  */
-async function attachWithOptionalEdit(picked: string[], channel: 'reference' | 'input'): Promise<void> {
+async function attachWithOptionalEdit(picked: string[], channel: 'reference' | 'input' | 'end'): Promise<void> {
   if (!picked.length) return
   if (
     await confirm('Resize or crop the selected image(s) before adding?', {
@@ -1948,10 +1956,12 @@ async function addControlVideo(): Promise<void> {
 function clearControlVideo(): void {
   controlVideoPath.value = ''
 }
-// End image (--end-img, FLF2V) — dormant while every entry has show:false.
+// End image (--end-img, FLF2V) — gated by the `end_image_input` descriptor's
+// `show`. Offers the same resize/crop editor as the input/reference channels:
+// the confirm asks Edit vs. Add as-is, then the editor produces the final path.
 async function addEndImage(): Promise<void> {
-  const picked = await window.api.pickMedia([{ name: 'Images', extensions: ['jpg', 'jpeg', 'png'] }])
-  if (picked.length) endImagePath.value = picked[0]
+  const picked = await window.api.pickImages()
+  await attachWithOptionalEdit(picked, 'end')
 }
 function clearEndImage(): void {
   endImagePath.value = ''
@@ -3512,11 +3522,16 @@ function fmtBytes(n: number): string {
             <div v-if="m.refs && m.refs.length" class="refs">
               <ImageFromPath v-for="(r, i) in m.refs" :key="i" :path="r" :alt="'reference ' + (i + 1)" :max="120" />
             </div>
-            <!-- Video-era channel chips (display-only, like refs). -->
+            <!-- Video-era channel chips (display-only, like refs). The end
+                 image renders as a thumbnail with an "end" badge — it is an
+                 image file, so it previews like the input/reference channels. -->
             <div v-if="m.audioPath || m.controlVideoPath || m.endImagePath || m.videoInputPath || m.audioReferencePaths?.length || m.videoReferencePaths?.length" class="refs">
               <span v-if="m.audioPath" class="chip-label mono" :title="m.audioPath">♪ {{ mediaBaseName(m.audioPath) }}</span>
               <span v-if="m.controlVideoPath" class="chip-label mono" :title="m.controlVideoPath">▣ {{ mediaBaseName(m.controlVideoPath) }}</span>
-              <span v-if="m.endImagePath" class="chip-label mono" :title="m.endImagePath">⇥ {{ mediaBaseName(m.endImagePath) }}</span>
+              <div v-if="m.endImagePath" class="ref-thumb">
+                <ImageFromPath :path="m.endImagePath" :alt="'end image'" :max="72" />
+                <span class="input-badge">end</span>
+              </div>
               <span v-if="m.videoInputPath" class="chip-label mono" :title="m.videoInputPath">▶ {{ mediaBaseName(m.videoInputPath) }}</span>
               <span v-for="p in m.audioReferencePaths ?? []" :key="'ar' + p" class="chip-label mono" :title="p">♪ {{ mediaBaseName(p) }}</span>
               <span v-for="p in m.videoReferencePaths ?? []" :key="'vr' + p" class="chip-label mono" :title="p">▣ {{ mediaBaseName(p) }}</span>
@@ -3773,8 +3788,12 @@ function fmtBytes(n: number): string {
             <span class="chip-label mono">▣ {{ mediaBaseName(controlVideoPath) }}</span>
             <button class="icon remove" title="Remove" @click="clearControlVideo()">×</button>
           </div>
-          <div v-if="endImagePath" class="ref-thumb chip" :title="endImagePath">
-            <span class="chip-label mono">⇥ {{ mediaBaseName(endImagePath) }}</span>
+          <!-- End image (--end-img, FLF2V): an image file, so it previews as a
+               thumbnail with an "end" badge — same treatment as the input
+               channel — instead of the text chip used for non-image media. -->
+          <div v-if="endImagePath" class="ref-thumb">
+            <ImageFromPath :path="endImagePath" :max="72" />
+            <span class="input-badge">end</span>
             <button class="icon remove" title="Remove" @click="clearEndImage()">×</button>
           </div>
           <div v-if="videoInputPath" class="ref-thumb chip" :title="videoInputPath">
@@ -5165,8 +5184,9 @@ textarea.enhance-busy,
   color: #fff;
   pointer-events: none;
 }
-/* Non-image channel chips (audio / control-frames dir / end image): a text
-   tile in the refs strip, and a plain inline chip on persisted messages. */
+/* Non-image channel chips (audio / control-frames dir / video input): a text
+   tile in the refs strip, and a plain inline chip on persisted messages.
+   (The end image is an image file — it renders as a thumbnail, not a chip.) */
 .ref-thumb.chip {
   display: inline-flex;
   align-items: center;

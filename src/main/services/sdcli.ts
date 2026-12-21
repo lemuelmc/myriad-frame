@@ -21,8 +21,8 @@ export interface SdCliPaths {
   modelBehavior?: 'all_in_one' | 'standalone'
   /**
    * WAN MoE high-noise expert — emitted as `--high-noise-diffusion-model`
-   * when set; its presence also gates the three `--high-noise-*` sampling
-   * flags (a single-expert model never gets stray high-noise flags).
+   * when set; its presence also gates `--high-noise-steps` (a single-expert
+   * model never gets stray high-noise flags).
    */
   highNoiseModel?: string
   /**
@@ -250,15 +250,15 @@ export function buildArgs(req: GenerationRequest, p: SdCliPaths): string[] {
   }
   // MoE high-noise sampling values — emitted ONLY when the high-noise expert
   // resolved, so a single-expert type can never carry stray high-noise flags.
+  // NOTE: only --high-noise-steps is emitted. The bundled runtimes (through
+  // 1248 / c48ce01, the newest in configurations/runtime.json) reject
+  // --high-noise-cfg-scale and --high-noise-sampling-method as unknown
+  // arguments (verified against `sd-cli --help` of runtime 1248), even though
+  // the newer .cached/docs/sd-cli/man.txt lists them. Do NOT re-add these two
+  // flags until the runtime catalog ships a build that accepts them.
   if (p.highNoiseModel) {
     if (typeof req.highSteps === 'number' && Number.isFinite(req.highSteps) && req.highSteps > 0) {
       args.push('--high-noise-steps', String(req.highSteps))
-    }
-    if (typeof req.highCfg === 'number' && Number.isFinite(req.highCfg)) {
-      args.push('--high-noise-cfg-scale', String(req.highCfg))
-    }
-    if (req.highSampler && req.highSampler.trim()) {
-      args.push('--high-noise-sampling-method', req.highSampler.trim())
     }
   }
   // Sigma scheduler — emitted only when the resolved value is a concrete,

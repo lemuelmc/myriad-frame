@@ -25,7 +25,7 @@ import { ref } from 'vue'
  */
 
 /** The attach callback ChatPanel registers — takes a path list + channel. */
-type AttachCallback = (paths: string[], channel: 'input' | 'reference') => Promise<void>
+type AttachCallback = (paths: string[], channel: 'input' | 'reference' | 'end') => Promise<void>
 
 let attachCb: AttachCallback | null = null
 
@@ -72,7 +72,7 @@ export function registerComposerAttach(cb: AttachCallback): void {
  */
 export async function useGeneratedImageAs(
   path: string,
-  channel: 'input' | 'reference'
+  channel: 'input' | 'reference' | 'end'
 ): Promise<void> {
   if (!attachCb) return
   await attachCb([path], channel)

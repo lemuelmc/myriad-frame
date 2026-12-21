@@ -8,7 +8,7 @@
 import { defineStore } from 'pinia'
 
 /** Which composer channel the picked images were being added to. */
-export type ResizeChannel = 'input' | 'reference'
+export type ResizeChannel = 'input' | 'reference' | 'end'
 
 export interface ResizeQueueItem {
   /** Original picked path — never modified, only read. */
