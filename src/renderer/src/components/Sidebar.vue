@@ -27,7 +27,9 @@ const settingsStore = useSettingsStore()
 const genStore = useGenerationStore()
 const renamingId = ref<string | null>(null)
 const renameValue = ref('')
-const renameEl = ref<HTMLInputElement | null>(null)
+// Inside a v-for: Vue collects this template ref into an ARRAY, not a single
+// element (same trap as SessionTree.vue's rename refs) — focus via [0].
+const renameEl = ref<(HTMLInputElement | null)[]>([])
 const creating = ref(false)
 const newName = ref('')
 const newNameEl = ref<HTMLInputElement | null>(null)
@@ -163,8 +165,11 @@ function startRename(id: string, current: string): void {
   renamingId.value = id
   renameValue.value = current
   void nextTick(() => {
-    renameEl.value?.focus()
-    renameEl.value?.select()
+    const input = renameEl.value[0]
+    if (input) {
+      input.focus()
+      input.select()
+    }
   })
 }
 

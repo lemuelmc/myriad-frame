@@ -14,7 +14,7 @@
  * All mutations go through the sessions store; DnD is disabled while a
  * search query is active (the parent renders the flat list instead).
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch, type Ref } from 'vue'
 import type { Session, SessionFolder } from '@shared/types'
 import { useGenerationStore } from '../stores/generation'
 import { useSessionsStore } from '../stores/sessions'
@@ -59,14 +59,28 @@ const emit = defineEmits<{
 const sessionsStore = useSessionsStore()
 const genStore = useGenerationStore()
 
-// ---- local rename state (folder + session rows) ----
-const renamingFolderId = ref<string | null>(null)
-const renameFolderValue = ref('')
-const renameFolderEl = ref<HTMLInputElement | null>(null)
+ // ---- local rename state (folder + session rows) ----
+ // Both rename inputs live inside v-for loops, so Vue collects their template
+ // refs into an ARRAY (the ref type is (HTMLInputElement | null)[]), not a
+ // single element — calling .focus() on the array threw
+ // "renameSessionEl.value?.focus is not a function". Focus via the array's
+ // first mounted element instead.
+ const renameFolderEl = ref<(HTMLInputElement | null)[]>([])
+ const renameSessionEl = ref<(HTMLInputElement | null)[]>([])
 
-const renamingSessionId = ref<string | null>(null)
-const renameSessionValue = ref('')
-const renameSessionEl = ref<HTMLInputElement | null>(null)
+ function focusRenameEl(el: Ref<(HTMLInputElement | null)[]>): void {
+   const input = el.value[0]
+   if (input) {
+     input.focus()
+     input.select()
+   }
+ }
+
+ const renamingFolderId = ref<string | null>(null)
+ const renameFolderValue = ref('')
+
+ const renamingSessionId = ref<string | null>(null)
+ const renameSessionValue = ref('')
 
 const children = computed(() => sessionsStore.childrenOf(props.folderId))
 const folders = computed(() => sessionsStore.sortedFolders(props.folderId))
@@ -83,11 +97,8 @@ function toggleExpand(id: string): void {
 function startFolderRename(f: SessionFolder): void {
   renamingFolderId.value = f.id
   renameFolderValue.value = f.name
-  // Focus after render.
-  setTimeout(() => {
-    renameFolderEl.value?.focus()
-    renameFolderEl.value?.select()
-  }, 0)
+  // Focus after render (nextTick waits for the conditional input to mount).
+  void nextTick(() => focusRenameEl(renameFolderEl))
 }
 async function confirmFolderRename(): Promise<void> {
   const id = renamingFolderId.value
@@ -105,11 +116,8 @@ async function confirmFolderRename(): Promise<void> {
 function startSessionRename(s: Session): void {
   renamingSessionId.value = s.id
   renameSessionValue.value = s.name
-  // Focus after render.
-  setTimeout(() => {
-    renameSessionEl.value?.focus()
-    renameSessionEl.value?.select()
-  }, 0)
+  // Focus after render (nextTick waits for the conditional input to mount).
+  void nextTick(() => focusRenameEl(renameSessionEl))
 }
 async function confirmSessionRename(): Promise<void> {
   const id = renamingSessionId.value

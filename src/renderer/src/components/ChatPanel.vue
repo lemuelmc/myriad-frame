@@ -672,14 +672,16 @@ refChannelEnabled.value = refsEnabled.value
 const audioPath = ref('')
 const controlVideoPath = ref('')
 const endImagePath = ref('')
-// Video-as-input channel: gated on the sampling rule `video_input.show === true`
-// (not on the seedvr_upscale family), so the "Use as video input" hover button
-// and the composer picker show for any model whose config enables the video input
-// channel (seedvr2, mini_max_h3, wan2_2_vace).
+ // Video-as-input channel: gated on `video_input.show === true` PLUS the
+// consumer family — seedvr_upscale (source video to upscale) or
+// wan2_2_vace (source video extracted to --control-video frames in
+// gen:start). A bare `vid_gen` check would hijack mini_max_h3, whose
+// video_input is enabled but has no extraction consumer.
 const videoInputPath = ref('')
 const allowVideoInput = computed(() =>
   sampling.value?.video_input?.show === true &&
-  sampling.value?.mode === 'seedvr_upscale'
+  (sampling.value?.mode === 'seedvr_upscale' ||
+    (diffusionType.value === 'wan2_2_vace' && sampling.value?.control_video?.show === true))
 )
 // Sticky repeatable reference-channel states (arrays — one chip per path).
 const audioRefPaths = ref<string[]>([])
@@ -1923,7 +1925,10 @@ function removeRef(p: string): void {
 }
 
 async function addInputs(): Promise<void> {
-  if (videoInputPath.value) {
+  // SeedVR2 only: video and image inputs are exclusive there. VACE
+  // combines an input image with the control video, so the XOR guard
+  // must not fire when a control-video source is already attached.
+  if (videoInputPath.value && sampling.value?.mode === 'seedvr_upscale') {
     toast('Only one input type per process is allowed', 'warning')
     return
   }
@@ -1938,11 +1943,42 @@ function removeInput(p: string): void {
 function mediaBaseName(p: string): string {
   return p.split(/[\\/]/).pop() ?? p
 }
-// Driving audio (--audio, Wan2.2 S2V) — picked via the channel `accepts`
-// globs through the parameterized pickMedia invoke.
+ // Driving audio (--audio, Wan2.2 S2V) — picked via the channel `accepts`
+// globs through the parameterized pickMedia invoke. sd-cli needs WAV, so
+// extensions derive from the descriptor (WAV-only for Wan2.2 S2V) instead of
+// a hardcoded list that would offer mp3/ogg/flac.
 async function addAudio(): Promise<void> {
-  const picked = await window.api.pickMedia([{ name: 'Audio', extensions: ['wav', 'mp3', 'ogg', 'flac'] }])
-  if (picked.length) audioPath.value = picked[0]
+  const accepts = sampling.value?.audio_input.accepts
+  const extensions = accepts
+    ? accepts.map((g) => g.replace(/^\*\./, ''))
+    : ['wav']
+  const picked = await window.api.pickMedia([{ name: 'Audio', extensions }])
+  if (picked.length) {
+    audioPath.value = picked[0]
+    // Wan2.2 S2V only: the frame count follows the driving audio's duration
+    // (16 fps, one chunk — 33 / 77 / 81 frames). Write it as a session
+    // sampling override so gen:start merges it over the descriptor default
+    // and the sampling dialog shows it next open. Best-effort: a probe
+    // failure never blocks the pick or generation.
+    if (diffusionType.value === 'wan2_2_s2v') {
+      try {
+        const meta = await window.api.probeAudio(picked[0])
+        if (meta) {
+          const target = meta.durationSec * 16
+          const frames = [33, 77, 81].reduce((best, candidate) =>
+            Math.abs(candidate - target) < Math.abs(best - target) ? candidate : best
+          )
+          const id = sessionsStore.activeId
+          if (id) {
+            await sessionsStore.setInputs(id, { sampling: { frames } })
+            toast(`~${meta.durationSec.toFixed(1)} s audio → ${frames} frames`, 'info')
+          }
+        }
+      } catch {
+        // Probe/setInputs failure: keep the audio pick, leave frames as-is.
+      }
+    }
+  }
 }
 function clearAudio(): void {
   audioPath.value = ''
@@ -1966,8 +2002,11 @@ async function addEndImage(): Promise<void> {
 function clearEndImage(): void {
   endImagePath.value = ''
 }
-// SeedVR2 upscale source video — picked via the channel `accepts` globs
-// through the parameterized pickMedia invoke. XOR-guarded against images.
+ // Source video — picked via the channel `accepts` globs through the
+// parameterized pickMedia invoke. SeedVR2 upscale source; for wan2_2_vace
+// the control-video source (extracted to frames in gen:start). XOR-guarded
+// against images for SeedVR2 only — VACE combines an input image with the
+// control video.
 async function addVideoInput(): Promise<void> {
   const accepts = sampling.value?.video_input.accepts
   const extensions = accepts
@@ -1975,7 +2014,7 @@ async function addVideoInput(): Promise<void> {
     : ['mp4', 'mov', 'avi']
   const picked = await window.api.pickMedia([{ name: 'Video', extensions }])
   if (!picked.length) return
-  if (inputImages.value.length > 0) {
+  if (inputImages.value.length > 0 && sampling.value?.mode === 'seedvr_upscale') {
     toast('Only one input type per process is allowed', 'warning')
     return
   }
@@ -1984,12 +2023,13 @@ async function addVideoInput(): Promise<void> {
 function clearVideoInput(): void {
   videoInputPath.value = ''
 }
-// Attach a *generated* video (from a prior vid_gen run) to the SeedVR2
-// input slot (--input-frames, extracted in gen:start). Mirrors the
-// addVideoInput() XOR guard: if an image input is already attached,
-// reject the video with the same "one input type" warning.
+ // Attach a *generated* video (from a prior vid_gen run) to the video-input
+// slot (--input-frames for SeedVR2, extracted to --control-video frames for
+// wan2_2_vace). Mirrors the addVideoInput() XOR guard: SeedVR2-only — if an
+// image input is already attached, reject the video with the same "one
+// input type" warning. VACE accepts both, in either attach order.
 async function attachGeneratedVideoAsInput(path: string): Promise<void> {
-  if (inputImages.value.length > 0) {
+  if (inputImages.value.length > 0 && sampling.value?.mode === 'seedvr_upscale') {
     toast('Only one input type per process is allowed', 'warning')
     return
   }
@@ -4096,8 +4136,8 @@ function fmtBytes(n: number): string {
             v-if="allowVideoInput"
             class="icon"
             :class="{ active: !!videoInputPath }"
-            title="Video to upscale (SeedVR2)"
-            aria-label="Video to upscale"
+            :title="diffusionType === 'wan2_2_vace' ? 'Control video (VACE)' : 'Video to upscale (SeedVR2)'"
+            :aria-label="diffusionType === 'wan2_2_vace' ? 'Control video' : 'Video to upscale'"
             :disabled="busy"
             @click="addVideoInput()"
           >

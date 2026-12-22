@@ -87,7 +87,7 @@ import { createRuntimeService } from './services/runtime'
 import { createSessionExportService } from './services/session-export'
 import { createSessionsService } from './services/sessions'
 import { createSettingsService } from './services/settings'
-import { convertAudio, convertToMp4, ensureFfmpeg, extractFrames, extractFrameAt, probeVideoMeta, extractFramePreview } from './services/ffmpeg'
+import { convertAudio, convertToMp4, ensureFfmpeg, extractFrames, extractFrameAt, probeVideoMeta, probeAudioMeta, extractFramePreview } from './services/ffmpeg'
 import { defaultModelInstalled, enhancePrompt, stopActiveEnhance } from './services/llm'
 import { ensureLlmRuntime, llmStatus } from './services/llm-runtime'
 import {
@@ -170,7 +170,7 @@ function cleanupEnabled(): boolean {
   }
 }
 
-/** in-flight generations: sessionId -> { gen, sessionId, messageId, converting?, inputFramesDir? } */
+/** in-flight generations: sessionId -> { gen, sessionId, messageId, converting?, inputFramesDir?, vaceFramesDir? } */
 const activeGens = new Map<
   string,
   {
@@ -181,6 +181,8 @@ const activeGens = new Map<
     converting?: boolean
     /** extracted frames directory (seedvr_upscale video input) — cleaned up on gen:stop */
     inputFramesDir?: string
+    /** extracted control-video frames directory (wan2_2_vace video input) — cleaned up on gen:stop */
+    vaceFramesDir?: string
   }
 >()
 
@@ -1117,6 +1119,22 @@ export function registerIpc(): void {
     }
   )
 
+  // Probe audio metadata ({ durationSec }) for the Wan2.2 S2V
+  // audio-duration → frames suggestion. Returns null on missing source /
+  // probe failure — the renderer never blocks generation on it.
+  ipcMain.handle(
+    'app:probeAudio',
+    async (_e, audioPath: string): Promise<{ durationSec: number } | null> => {
+      if (!existsSync(audioPath)) return null
+      try {
+        return await probeAudioMeta(audioPath)
+      } catch (err) {
+        log.warn(`[app] probeAudio failed for ${audioPath}: ${err instanceof Error ? err.message : String(err)}`)
+        return null
+      }
+    }
+  )
+
   // Reveal a file in the OS file manager (selects it). Returns false when the
   // path no longer exists (e.g. deleted between saving and clicking the link).
   ipcMain.handle('app:showInFolder', (_e, p: string): boolean => {
@@ -1721,6 +1739,15 @@ export function registerIpc(): void {
             initImage = undefined
           }
         }
+        // Wan2.2 VACE: a video-file input is extracted to a frames directory
+        // in gen:start (8 fps, like the guide's V2V pattern) and fed to
+        // --control-video. Display-only preview — no filesystem work; the
+        // placeholder lands on req.controlVideoPath (buildArgs reads req,
+        // not the paths local) and req.inputFramesDir stays untouched so
+        // no spurious --input-frames appears.
+        if (req.diffusionType === 'wan2_2_vace' && sampling.control_video.show === true && req.videoInputPath && existsSync(req.videoInputPath)) {
+          req.controlVideoPath = '<extracted-frames-dir>'
+        }
         const latentUpscalerRes = req.upscale ? resolveCompanionPaths('latent_upscaler', latentUpscalerCompanions, req.latentUpscaler, req.latentUpscalerProvider, (f) => hubRepo.latent_upscaler?.[f]?.default ?? hubRepo.latent_upscaler?.[f]?.default_split_file_name ?? '') : { resolved: [], missing: [] }
         const latentUpscalerDeclared = !!req.latentUpscaler || latentUpscalerCompanions.some((c) => !!hubRepo.latent_upscaler?.[c.from]?.default || !!hubRepo.latent_upscaler?.[c.from]?.default_split_file_name)
         if (req.upscale && latentUpscalerDeclared && latentUpscalerRes.resolved.length === 0) { reject(new Error(`Latent upscaler not found`)); return }
@@ -2285,7 +2312,7 @@ export function registerIpc(): void {
         ? sampling.control_video.default.trim()
         : undefined
     const controlVideoCandidate = req.controlVideoPath ?? controlVideoDefault
-    const controlVideoPath =
+    let controlVideoPath =
       sampling.control_video.show === true &&
       controlVideoCandidate &&
       existsSync(controlVideoCandidate)
@@ -2893,6 +2920,47 @@ export function registerIpc(): void {
       req.vsrTemporalChunkSize = posNum(sampling.vsr_temporal_chunk_size?.default)
     }
 
+    // Wan2.2 VACE: a video-file input becomes the --control-video frames
+    // directory — extract at 8 fps (the guide's V2V pattern) into
+    // data/tmp/<sessionId>/frames-<random-id>/. Mirrors the seedvr_upscale
+    // extraction above: same progress/error surfacing, partial-dir cleanup,
+    // and debug.cleanup retention. The extracted dir lives in the
+    // handler-local vaceFramesDir (never req.inputFramesDir — that would
+    // emit a spurious --input-frames) and is carried onto the activeGens
+    // entry for stop-time cleanup. req.videoInputPath stays set: emission
+    // reads only req.controlVideoPath, and persistence already captured the
+    // source video.
+    let vaceFramesDir: string | undefined
+    if (req.diffusionType === 'wan2_2_vace' && sampling.control_video.show === true && req.videoInputPath && existsSync(req.videoInputPath)) {
+      sendProgress(req.sessionId, assistantMsg.id, {
+        status: 'progress',
+        message: 'Extracting control-video frames…'
+      })
+      const framesDir = join(dataRoot(), 'tmp', req.sessionId, `frames-${randomUUID()}`)
+      try {
+        await extractFrames(req.videoInputPath, framesDir, { fps: 8 })
+        sendProgress(req.sessionId, assistantMsg.id, {
+          status: 'progress',
+          message: 'Frames extracted. Starting generation…'
+        })
+      } catch (e) {
+        rmSync(framesDir, { recursive: true, force: true })
+        sendProgress(req.sessionId, assistantMsg.id, {
+          status: 'progress',
+          message: 'Frame extraction failed'
+        })
+        sendProgress(req.sessionId, assistantMsg.id, {
+          status: 'error',
+          error: (e as Error).message || 'Frame extraction failed'
+        })
+        sessions.updateMessage(req.sessionId, assistantMsg.id, { status: 'error' })
+        return assistantMsg.id
+      }
+      vaceFramesDir = framesDir
+      req.controlVideoPath = framesDir
+      controlVideoPath = framesDir
+    }
+
     // vid_gen runs produce a Motion-JPEG .avi — the bundled runtime has no
     // ffmpeg muxer and man.txt lists ".avi, .webm, and animated .webp" as the
     // single-file video outputs. Requesting .mp4 makes sd-cli APPEND .avi to
@@ -2908,7 +2976,7 @@ export function registerIpc(): void {
       model: modelPath,
       modelBehavior,
       // WAN MoE companion — emitted as --high-noise-diffusion-model (its
-      // presence also gates the three --high-noise-* sampling flags).
+      // presence also gates the single emitted --high-noise-steps flag).
       highNoiseModel: highNoisePath,
       // Unified companion arrays — one { path, useAs } per companion file;
       // buildArgs emits one --<useAs> <path> per item (VAE skipped for
@@ -3034,6 +3102,11 @@ export function registerIpc(): void {
             if (req.inputFramesDir && cleanupEnabled()) {
               rmSync(req.inputFramesDir, { recursive: true, force: true })
             }
+            // wan2_2_vace video input: delete the extracted control-video
+            // frames dir (intermediate artifact). Gated on debug.cleanup.
+            if (vaceFramesDir && cleanupEnabled()) {
+              rmSync(vaceFramesDir, { recursive: true, force: true })
+            }
         }
         void finish()
       },
@@ -3049,6 +3122,11 @@ export function registerIpc(): void {
         if (req.inputFramesDir && cleanupEnabled()) {
           rmSync(req.inputFramesDir, { recursive: true, force: true })
         }
+        // wan2_2_vace video input: delete the extracted control-video frames
+        // dir even on failure (intermediate artifact). Gated on debug.cleanup.
+        if (vaceFramesDir && cleanupEnabled()) {
+          rmSync(vaceFramesDir, { recursive: true, force: true })
+        }
         sendProgress(req.sessionId, assistantMsg.id, {
           status: 'error',
           error: shortGenError(message) || 'Generation failed'
@@ -3056,7 +3134,7 @@ export function registerIpc(): void {
       }
     })
 
-    activeGens.set(req.sessionId, { gen, sessionId: req.sessionId, messageId: assistantMsg.id, inputFramesDir: req.inputFramesDir })
+    activeGens.set(req.sessionId, { gen, sessionId: req.sessionId, messageId: assistantMsg.id, inputFramesDir: req.inputFramesDir, vaceFramesDir })
     return assistantMsg.id
   })
 
@@ -3072,6 +3150,10 @@ export function registerIpc(): void {
     // Gated on application.json debug.cleanup (default true).
     if (entry.inputFramesDir && cleanupEnabled()) {
       rmSync(entry.inputFramesDir, { recursive: true, force: true })
+    }
+    // wan2_2_vace video input: clean up extracted control-video frames on stop.
+    if (entry.vaceFramesDir && cleanupEnabled()) {
+      rmSync(entry.vaceFramesDir, { recursive: true, force: true })
     }
     sdcli.stop(entry.gen)
     sessions.updateMessage(entry.sessionId, entry.messageId, { status: 'stopped' })

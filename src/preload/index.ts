@@ -133,6 +133,13 @@ const api = {
    */
   probeVideo: (p: string): Promise<{ durationSec: number; fps?: number } | null> =>
     ipcRenderer.invoke('app:probeVideo', p),
+  /**
+   * Probe audio metadata ({ durationSec }) for the Wan2.2 S2V
+   * audio-duration → frames suggestion. Resolves null on missing source /
+   * probe failure.
+   */
+  probeAudio: (p: string): Promise<{ durationSec: number } | null> =>
+    ipcRenderer.invoke('app:probeAudio', p),
   /** Reveal the file in the OS file manager (selects the file). */
   showInFolder: (p: string): Promise<boolean> => ipcRenderer.invoke('app:showInFolder', p),
   /** Open the file with the OS default application (e.g. the .avi video player). */

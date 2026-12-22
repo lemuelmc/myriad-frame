@@ -3007,6 +3007,23 @@ onMounted(async () => {
                   </td>
                 </tr>
                 <tr>
+                  <td>Temporal Tiling</td>
+                  <td>
+                    <select v-model="perf.temporalTiling">
+                      <option :value="false">Off</option>
+                      <option :value="true">On</option>
+                    </select>
+                    <span class="faint">Temporal VAE decode tiling (e.g. Wan2.2 TI2V 5B long clips). Independent of VAE Tile Size — the guide pattern combines both.</span>
+                  </td>
+                </tr>
+                <tr>
+                  <td>Extra Tiling Args</td>
+                  <td>
+                    <input v-model="perf.extraTilingArgs" type="text" placeholder="temporal_tile_frames=4,temporal_decode_frames=2" style="width: 360px" />
+                    <span class="faint">Raw --extra-tiling-args value; emitted whenever non-empty, even without Temporal Tiling. temporal_decode_frames is honored only by Wan2.2 TI2V 5B.</span>
+                  </td>
+                </tr>
+                <tr>
                   <td>Force CPU Offload</td>
                   <td>
                     <select v-model="perf.offloadToCpu">

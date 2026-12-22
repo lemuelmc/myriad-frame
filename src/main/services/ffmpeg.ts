@@ -273,24 +273,29 @@ export async function convertToMp4(input: string): Promise<string> {
 /**
  * Extract a video into numbered PNG frames using the bundled ffmpeg.
  * Frames are written to `framesDir/%06d.png` in source order.
- * `-fps_mode passthrough` preserves the source frame rate (no
- * duplication / dropping).
+ * Without `fps`, `-fps_mode passthrough` preserves the source frame rate
+ * (no duplication / dropping). With `fps` set, `-vf fps=<n>` pins the
+ * extraction rate instead (VACE control-video extraction: the guide's V2V
+ * examples extract at 8 fps).
  */
-export async function extractFrames(videoPath: string, framesDir: string): Promise<void> {
+export async function extractFrames(videoPath: string, framesDir: string, options?: { fps?: number }): Promise<void> {
   const binary = await ensureFfmpeg()
   mkdirSync(framesDir, { recursive: true })
+  const fpsArgs = options?.fps != null && Number.isFinite(options.fps) && options.fps > 0
+    ? ['-vf', `fps=${options.fps}`]
+    : ['-fps_mode', 'passthrough']
   // Debug aid (same pattern as convertToMp4)
   if (createSettingsService().get().debug) {
     const quoteArg = (a: string): string =>
       /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
     console.log(`[ffmpeg] ${[binary, ...[
-      '-i', videoPath, '-fps_mode', 'passthrough', join(framesDir, '%06d.png')
+      '-i', videoPath, ...fpsArgs, join(framesDir, '%06d.png')
     ].map(quoteArg)].join(' ')}`)
   }
   await new Promise<void>((resolve, reject) => {
     const child = spawn(binary, [
       '-i', videoPath,
-      '-fps_mode', 'passthrough',
+      ...fpsArgs,
       join(framesDir, '%06d.png')
     ], { windowsHide: true })
     let stderr = ''
@@ -319,44 +324,95 @@ const FORMAT_EXT: Record<AudioFormat, string> = {
   m4a: '.m4a'
 }
 
-/**
+ /**
  * Extract a single frame from a video as PNG using the bundled ffmpeg.
  * `-ss` before `-i` is fast-seek (lands on nearest decodable frame — fine
  * for a UI preview); `-frames:v 1` grabs one frame only. `-y` since the
  * output path is fresh. Mirrors the extractFrames() spawn/stderr-tail
  * pattern.
+ *
+ * Seek clamping: the requested time can land PAST the last decodable
+ * frame — the container `Duration:` (e.g. 2.0625s at 16 fps) extends
+ * ~1/fps beyond the last frame's timestamp (2.00s), and the dialog's
+ * `currentTime` can sit at/above the duration. ffmpeg treats a seek past
+ * the last frame as a no-op success: exit 0, `frame= 0`, no output file
+ * written (verified against the bundled build). So probe the source
+ * first and clamp to `duration - 1/fps` (or `duration - 0.001` when fps
+ * is unknown), keeping the seek inside the decodable range. As defense
+ * in depth, an exit-0 close with a missing/0-byte output now rejects
+ * instead of resolving.
  */
-export async function extractFrameAt(videoPath: string, timeSeconds: number, outPath: string): Promise<void> {
-  const binary = await ensureFfmpeg()
-  // Debug aid (same pattern as convertToMp4)
-  if (createSettingsService().get().debug) {
-    const quoteArg = (a: string): string =>
-      /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
-    console.log(`[ffmpeg] ${[binary, ...[
-      '-y', '-ss', timeSeconds.toFixed(1), '-i', videoPath, '-frames:v', '1', outPath
-    ].map(quoteArg)].join(' ')}`)
+ export async function extractFrameAt(videoPath: string, timeSeconds: number, outPath: string): Promise<void> {
+   const binary = await ensureFfmpeg()
+   let seek = timeSeconds
+   try {
+     const { durationSec, fps } = await probeVideoMeta(videoPath)
+     if (Number.isFinite(durationSec) && durationSec > 0) {
+       const margin = fps && fps > 0 ? 1 / fps : 0.001
+       seek = Math.max(0, Math.min(seek, durationSec - margin))
+     }
+   } catch {
+     // Probe failure: keep the caller's time and rely on the output
+     // verification below (the IPC handler guards the source path).
+   }
+   // 3 decimals: preserves the caller's precision instead of rounding a
+   // near-end seek upward past the last frame (the original toFixed(1)
+   // bug: 2.06 -> 2.1 on a 2.06s clip).
+   const seekArg = seek.toFixed(3)
+   // Debug aid (same pattern as convertToMp4)
+   if (createSettingsService().get().debug) {
+     const quoteArg = (a: string): string =>
+       /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+     console.log(`[ffmpeg] ${[binary, ...[
+       '-y', '-ss', seekArg, '-i', videoPath, '-frames:v', '1', outPath
+     ].map(quoteArg)].join(' ')}`)
+   }
+   await new Promise<void>((resolve, reject) => {
+     // For single-frame extraction from H.264, using -ss before -i is the
+     // standard fast-seek approach (lands on the nearest decodable frame).
+     const child = spawn(binary, [
+       '-y',
+       '-ss', seekArg,
+       '-i', videoPath,
+       '-frames:v', '1',
+       outPath
+     ], { windowsHide: true })
+     let stderr = ''
+     child.stderr?.on('data', (chunk: Buffer) => {
+       stderr = (stderr + chunk.toString('utf8')).slice(-4000)
+     })
+     child.on('error', reject)
+     child.on('close', (code) => {
+       if (code !== 0) {
+         reject(new Error(`ffmpeg frame extraction failed (exit ${code}): ${stderr.slice(-500).trim()}`))
+         return
+       }
+       // ffmpeg exits 0 with `frame= 0` and no output file when the seek
+       // lands past the last decodable frame — surface that as a failure
+       // instead of letting the caller report a phantom success.
+       if (!existsSync(outPath) || statSync(outPath).size === 0) {
+         reject(new Error(`ffmpeg frame extraction produced no output (seek ${seekArg}s) — request a time before the end of the video`))
+         return
+       }
+       resolve()
+     })
+   })
+ }
+
+/**
+ * Parse the `Duration: 00:00:05.00` line from `ffmpeg -i` stderr (stable
+ * ffmpeg format). Shared by the video and audio probes so the two parsers
+ * cannot drift.
+ */
+function parseDurationSec(stderr: string): number {
+  const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/)
+  if (!durMatch) {
+    throw new Error(`Could not parse duration from ffmpeg stderr: ${stderr.slice(-300).trim()}`)
   }
-  await new Promise<void>((resolve, reject) => {
-    // For single-frame extraction from H.264, using -ss before -i is the standard
-    // fast-seek approach. We round to 1 decimal place to avoid edge cases where
-    // high-precision seeks land on non-decodable frames.
-    const child = spawn(binary, [
-      '-y',
-      '-ss', timeSeconds.toFixed(1),
-      '-i', videoPath,
-      '-frames:v', '1',
-      outPath
-    ], { windowsHide: true })
-    let stderr = ''
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString('utf8')).slice(-4000)
-    })
-    child.on('error', reject)
-    child.on('close', (code) => {
-      if (code === 0) resolve()
-      else reject(new Error(`ffmpeg frame extraction failed (exit ${code}): ${stderr.slice(-500).trim()}`))
-    })
-  })
+  const hours = parseInt(durMatch[1], 10)
+  const minutes = parseInt(durMatch[2], 10)
+  const seconds = parseFloat(durMatch[3])
+  return hours * 3600 + minutes * 60 + seconds
 }
 
 /**
@@ -379,20 +435,45 @@ export async function probeVideoMeta(videoPath: string): Promise<{ durationSec: 
     })
     child.on('error', reject)
     child.on('close', () => {
-      // ffmpeg -i exits 1 (no output specified) — that's expected; parse stderr.
-      const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/)
-      if (!durMatch) {
-        reject(new Error(`Could not parse duration from ffmpeg stderr: ${stderr.slice(-300).trim()}`))
-        return
+      try {
+        // ffmpeg -i exits 1 (no output specified) — that's expected; parse stderr.
+        const durationSec = parseDurationSec(stderr)
+        // fps is optional — look for `25 fps` or `25 tbr` in the stream line.
+        const fpsMatch = stderr.match(/(\d+(?:\.\d+)?)\s+(?:fps|tbr)/)
+        const fps = fpsMatch ? parseFloat(fpsMatch[1]) : undefined
+        resolve({ durationSec, fps })
+      } catch (err) {
+        reject(err)
       }
-      const hours = parseInt(durMatch[1], 10)
-      const minutes = parseInt(durMatch[2], 10)
-      const seconds = parseFloat(durMatch[3])
-      const durationSec = hours * 3600 + minutes * 60 + seconds
-      // fps is optional — look for `25 fps` or `25 tbr` in the stream line.
-      const fpsMatch = stderr.match(/(\d+(?:\.\d+)?)\s+(?:fps|tbr)/)
-      const fps = fpsMatch ? parseFloat(fpsMatch[1]) : undefined
-      resolve({ durationSec, fps })
+    })
+  })
+}
+
+/**
+ * Probe audio metadata (duration only) using `ffmpeg -i`. A WAV prints the
+ * same `Duration:` line as a video, so the shared `parseDurationSec` applies.
+ * Used by the Wan2.2 S2V audio-duration → frames suggestion.
+ */
+export async function probeAudioMeta(audioPath: string): Promise<{ durationSec: number }> {
+  const binary = await ensureFfmpeg()
+  if (createSettingsService().get().debug) {
+    const quoteArg = (a: string): string =>
+      /\s/.test(a) && !(a.startsWith('"') && a.endsWith('"')) ? `"${a}"` : a
+    console.log(`[ffmpeg] ${[binary, ...['-i', audioPath].map(quoteArg)].join(' ')}`)
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(binary, ['-i', audioPath], { windowsHide: true })
+    let stderr = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000)
+    })
+    child.on('error', reject)
+    child.on('close', () => {
+      try {
+        resolve({ durationSec: parseDurationSec(stderr) })
+      } catch (err) {
+        reject(err)
+      }
     })
   })
 }

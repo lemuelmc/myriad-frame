@@ -250,12 +250,13 @@ export function buildArgs(req: GenerationRequest, p: SdCliPaths): string[] {
   }
   // MoE high-noise sampling values — emitted ONLY when the high-noise expert
   // resolved, so a single-expert type can never carry stray high-noise flags.
-  // NOTE: only --high-noise-steps is emitted. The bundled runtimes (through
-  // 1248 / c48ce01, the newest in configurations/runtime.json) reject
-  // --high-noise-cfg-scale and --high-noise-sampling-method as unknown
-  // arguments (verified against `sd-cli --help` of runtime 1248), even though
-  // the newer .cached/docs/sd-cli/man.txt lists them. Do NOT re-add these two
-  // flags until the runtime catalog ships a build that accepts them.
+  // NOTE: only --high-noise-steps is emitted. --high-noise-cfg-scale and
+  // --high-noise-sampling-method are absent from the cached
+  // .cached/docs/sd-cli/man.txt and from the live `sd-cli --help` of
+  // runtime 1248 / c48ce01 (the newest in configurations/runtime.json —
+  // grep-confirmed 2026-12-21); the guide states dual experts share
+  // CFG/sampler. Do NOT re-add these two flags until the runtime catalog
+  // ships a build that accepts them.
   if (p.highNoiseModel) {
     if (typeof req.highSteps === 'number' && Number.isFinite(req.highSteps) && req.highSteps > 0) {
       args.push('--high-noise-steps', String(req.highSteps))
@@ -504,6 +505,16 @@ export function pushPerformanceArgs(
     args.push('--vae-tiling')
     args.push('--vae-tile-size', perf.vaeTiling.tileSize)
     args.push('--vae-tile-overlap', String(perf.vaeTiling.overlap))
+  }
+  // --temporal-tiling / --extra-tiling-args: independent — extra args may be
+  // set without the flag. Separate from --vae-tiling above; the guide's
+  // TI2V pattern combines all three.
+  if (perf.temporalTiling) {
+    args.push('--temporal-tiling')
+  }
+  const extraTilingArgs = (perf.extraTilingArgs ?? '').trim()
+  if (extraTilingArgs) {
+    args.push('--extra-tiling-args', extraTilingArgs)
   }
   if (perf.offloadToCpu === 'on') {
     args.push('--offload-to-cpu')

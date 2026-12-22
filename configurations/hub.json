@@ -124,6 +124,7 @@
     {"name": "inclusion_ai", "label": "Inclusion AI"},
     {"name": "molbal", "label": "molbal"},
     {"name": "thedeoxen", "label": "The Deoxen"},
+    {"name": "lightx2v", "label": "lightx2v"},
     {"name": "toyxyz", "label": "Toyxyz"},
     {"name": "instantx", "label": "InstantX"},
     {"name": "xinsir", "label": "Xinsir"},
@@ -775,6 +776,38 @@
         "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5",
         "path": "/split_files/loras",
         "max_page": 1
+      },
+      {
+        "provider": "lightx2v",
+        "label": "lightx2v Wan2.2 T2V 4-step Lightning",
+        "description": "lightx2v 4-step lightning LoRAs (low/high noise) for the Wan2.2 T2V A14B MoE pair. The low-noise file also serves Wan2.2 S2V (4 steps, --cfg-scale 1.0) — the high-noise variant produces artifacts on S2V. Use <lora:wan2.2_t2v_A14b_low_noise_lora_rank64_lightx2v_4step_1217:1> and <lora:|high_noise|wan2.2_t2v_A14b_high_noise_lora_rank64_lightx2v_4step_1217:1>.",
+        "tags": [
+          "<lora:wan2.2_t2v_A14b_low_noise_lora_rank64_lightx2v_4step_1217:1>",
+          "<lora:|high_noise|wan2.2_t2v_A14b_high_noise_lora_rank64_lightx2v_4step_1217:1>"
+        ],
+        "families": ["wan2_2_t2v", "wan2_2_s2v"],
+        "url": "https://huggingface.co/lightx2v/Wan2.2-Distill-Loras",
+        "path": "/",
+        "exclude_filter": [
+          {"pattern": "i2v", "constraint": "contains"},
+          {"pattern": "json", "constraint": "endswith"}
+        ]
+      },
+      {
+        "provider": "lightx2v",
+        "label": "lightx2v Wan2.2 I2V 4-step Lightning",
+        "description": "lightx2v 4-step lightning LoRAs (low/high noise) for the Wan2.2 I2V A14B MoE pair. Use <lora:wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022:1> and <lora:|high_noise|wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022:1>.",
+        "tags": [
+          "<lora:wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022:1>",
+          "<lora:|high_noise|wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022:1>"
+        ],
+        "families": ["wan2_2_i2v"],
+        "url": "https://huggingface.co/lightx2v/Wan2.2-Distill-Loras",
+        "path": "/",
+        "exclude_filter": [
+          {"pattern": "t2v", "constraint": "contains"},
+          {"pattern": "json", "constraint": "endswith"}
+        ]
       }
     ],
     "pixel_upscaler": {

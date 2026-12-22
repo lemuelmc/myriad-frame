@@ -1851,6 +1851,10 @@ export interface PerformanceSettings {
   paramBackend: ParamBackendMode
   /** free-form value used when paramBackend === 'custom' */
   paramBackendCustom: string
+  /** emit the valueless --temporal-tiling flag when true (temporal VAE decode tiling) */
+  temporalTiling: boolean
+  /** raw --extra-tiling-args string (e.g. 'temporal_tile_frames=4,temporal_decode_frames=2'); empty = omit the flag */
+  extraTilingArgs: string
 }
 
 // ---------- companions (requires) ----------

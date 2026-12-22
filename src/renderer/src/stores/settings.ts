@@ -62,7 +62,9 @@ export const defaultPerformance: PerformanceSettings = {
   },
   offloadToCpu: 'off',
   paramBackend: 'off',
-  paramBackendCustom: ''
+  paramBackendCustom: '',
+  temporalTiling: false,
+  extraTilingArgs: ''
 }
 
 export const useSettingsStore = defineStore('settings', {
