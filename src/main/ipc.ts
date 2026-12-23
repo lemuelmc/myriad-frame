@@ -59,6 +59,7 @@ import type {
   TokenImportResult
 } from '@shared/types'
 import {
+  getAppRoot,
   loadAllConfigs,
   loadApplicationConfig,
   loadHubConfig,
@@ -170,7 +171,7 @@ function cleanupEnabled(): boolean {
   }
 }
 
-/** in-flight generations: sessionId -> { gen, sessionId, messageId, converting?, inputFramesDir?, vaceFramesDir? } */
+/** in-flight generations: sessionId -> { gen, sessionId, messageId, converting?, vaceFramesDir? } */
 const activeGens = new Map<
   string,
   {
@@ -179,8 +180,6 @@ const activeGens = new Map<
     messageId: string
     /** true while the post-generation .avi → .mp4 conversion runs */
     converting?: boolean
-    /** extracted frames directory (seedvr_upscale video input) — cleaned up on gen:stop */
-    inputFramesDir?: string
     /** extracted control-video frames directory (wan2_2_vace video input) — cleaned up on gen:stop */
     vaceFramesDir?: string
   }
@@ -1727,24 +1726,30 @@ export function registerIpc(): void {
         req.highSampler = typeof sampling.high_sampler?.default === 'string' && sampling.high_sampler.default.trim() ? sampling.high_sampler.default.trim() : undefined
         req.upscale = sampling.upscale?.default === true
         req.upscalerSteps = posNum(sampling.upscaler_steps?.default)
-        // SeedVR2 seedvr_upscale: resolve upscale_factor + vsr_temporal-chunk
-        // from the merged descriptors. Display-only preview: no frame
-        // extraction — the XOR guard below only clears the image input so the
-        // preview does not show both --init-img and --input-frames.
+        // SeedVR2 seedvr_upscale (DGL): resolve upscale_factor + window_size
+        // from the merged descriptors. Display-only preview — no filesystem
+        // work beyond the template existsSync check below. Resolve the
+        // effective input ONCE with buildArgs' precedence (image wins via
+        // p.initImage ?? req.videoInputPath): the template is keyed on it so
+        // the preview never shows a video template fed an image input.
+        let seedvrDglScript: string | undefined
+        let seedvrEffVideo = false
         if (req.genMode === 'seedvr_upscale') {
           req.upscaleFactor = posNum(sampling.upscale_factor?.default)
-          req.vsrTemporalChunkSize = posNum(sampling.vsr_temporal_chunk_size?.default)
-          if (req.videoInputPath && existsSync(req.videoInputPath)) {
-            req.inputFramesDir = '<extracted-frames-dir>'
-            initImage = undefined
-          }
+          req.windowSize = posNum(sampling.window_size?.default)
+          seedvrEffVideo = !initImage && !!req.videoInputPath && existsSync(req.videoInputPath)
+          seedvrDglScript = join(
+            getAppRoot(),
+            'dgl_template',
+            'seedvr2',
+            seedvrEffVideo ? 'seedvr2-3b-video-upscale.dgl' : 'seedvr2-3b-image-upscale.dgl'
+          )
         }
         // Wan2.2 VACE: a video-file input is extracted to a frames directory
         // in gen:start (8 fps, like the guide's V2V pattern) and fed to
         // --control-video. Display-only preview — no filesystem work; the
         // placeholder lands on req.controlVideoPath (buildArgs reads req,
-        // not the paths local) and req.inputFramesDir stays untouched so
-        // no spurious --input-frames appears.
+        // not the paths local).
         if (req.diffusionType === 'wan2_2_vace' && sampling.control_video.show === true && req.videoInputPath && existsSync(req.videoInputPath)) {
           req.controlVideoPath = '<extracted-frames-dir>'
         }
@@ -1842,11 +1847,12 @@ export function registerIpc(): void {
           }
         }
 
-        // seedvr_upscale: the output extension follows the input type — video →
-        // .avi, image → .png.
+        // seedvr_upscale: the output extension follows the effective input
+        // type — video → .avi, image → .png (seedvrEffVideo, resolved in the
+        // seedvr block above, matches buildArgs' input precedence).
         const outExt: 'png' | 'avi' =
           req.genMode === 'vid_gen' ? 'avi'
-          : req.genMode === 'seedvr_upscale' ? (req.videoInputPath && existsSync(req.videoInputPath) ? 'avi' : 'png')
+          : req.genMode === 'seedvr_upscale' ? (seedvrEffVideo ? 'avi' : 'png')
           : 'png'
         const output = newOutputPath(req.sessionId, 'preview', outExt)
         const paths = {
@@ -1865,7 +1871,7 @@ export function registerIpc(): void {
           ipAdapter: ipAdapterSpawn,
           controlNet: controlNetSpawn,
           initImage,
-          inputFramesDir: req.inputFramesDir,
+          dglScript: seedvrDglScript,
           mask: maskPath,
           references: existingRefs,
           audioPath,
@@ -2815,7 +2821,7 @@ export function registerIpc(): void {
         ...(req.upscale != null ? { upscale: req.upscale } : {}),
         ...(req.upscalerSteps != null ? { upscalerSteps: req.upscalerSteps } : {}),
         ...(req.upscaleFactor != null ? { upscaleFactor: req.upscaleFactor } : {}),
-        ...(req.vsrTemporalChunkSize != null ? { vsrTemporalChunkSize: req.vsrTemporalChunkSize } : {}),
+        ...(req.windowSize != null ? { windowSize: req.windowSize } : {}),
         ...(req.modelArgs ? { modelArgs: req.modelArgs } : {}),
         // seed is `number | '' | null`; null ⇒ random, '' is NOT a valid seed.
         seed: typeof req.seed === 'number' ? req.seed : null,
@@ -2843,17 +2849,21 @@ export function registerIpc(): void {
     }
     sessions.addMessage(req.sessionId, assistantMsg)
 
-    // SeedVR2 seedvr_upscale: the input is EITHER an image (--init-img) OR a
-    // video (--input-frames after ffmpeg extraction). Both → reject; neither
-    // → reject (sd-cli would have no source to upscale).
+    // SeedVR2 seedvr_upscale (DGL): the input is EITHER an image OR a video.
+    // The DGL template reads the source directly (video::load / image::load)
+    // — no ffmpeg frame extraction. Both → reject; neither → reject (the
+    // template would have no source to upscale).
     // NOTE: `initImage` is the authoritative image check — `existingInputs`
     // is already empty here (its element was spliced out when initImage was
-    // assigned at line ~1828–1832).
-    // Resolved input type → output extension (seedvr2.md): video → .avi,
-    // image → .png. Declared OUTSIDE the mode block (at handler scope) so it
-    // is in scope at the newOutputPath() call in section 6.3, which sits
-    // after the block below closes.
+    // assigned earlier in the handler).
+    // Resolved input type → output extension: video → .avi (→ .mp4 via
+    // convertToMp4), image → .png. Declared OUTSIDE the mode block (at handler
+    // scope) so it is in scope at the newOutputPath() call below, which sits
+    // after the block closes.
     let seedvrVideo = false
+    // DGL template path, resolved here and carried into the `paths` literal
+    // for buildArgs' `--script` flag.
+    let dglScript: string | undefined
     if (req.genMode === 'seedvr_upscale') {
       const hasImage = !!initImage
       const hasVideo = !!req.videoInputPath && existsSync(req.videoInputPath)
@@ -2873,63 +2883,39 @@ export function registerIpc(): void {
         sessions.updateMessage(req.sessionId, assistantMsg.id, { status: 'error' })
         return assistantMsg.id
       }
-      if (hasVideo) {
-        // Extract frames to data/tmp/<sessionId>/frames-<random-id>/.
-        // The gen:start handler has no top-level try/catch, so a failed
-        // extraction must be caught HERE and surfaced the same way the
-        // XOR / neither guards above do — otherwise the assistant message
-        // stays in status 'ok' with no image and no error event.
-        // Progress reporting: tell the user extraction is in progress.
+      // One template per input kind; 3B vs 7B Sharp is selected by dit_path
+      // (the resolved model file), not by a separate template. getAppRoot()
+      // resolves configurations/ in dev and packaged builds alike.
+      dglScript = join(
+        getAppRoot(),
+        'dgl_template',
+        'seedvr2',
+        hasVideo ? 'seedvr2-3b-video-upscale.dgl' : 'seedvr2-3b-image-upscale.dgl'
+      )
+      if (!existsSync(dglScript)) {
         sendProgress(req.sessionId, assistantMsg.id, {
-          status: 'progress',
-          message: 'Extracting video frames…'
+          status: 'error',
+          error: `SeedVR2 template not found: ${dglScript}`
         })
-        const framesDir = join(dataRoot(), 'tmp', req.sessionId, `frames-${randomUUID()}`)
-        try {
-          await extractFrames(req.videoInputPath!, framesDir)
-          // Extraction complete — clear the progress message.
-          sendProgress(req.sessionId, assistantMsg.id, {
-            status: 'progress',
-            message: 'Frames extracted. Starting generation…'
-          })
-        } catch (e) {
-          // Clean up partial frames before surfacing the error.
-          rmSync(framesDir, { recursive: true, force: true })
-          // Clear the progress message before showing the error.
-          sendProgress(req.sessionId, assistantMsg.id, {
-            status: 'progress',
-            message: 'Frame extraction failed'
-          })
-          sendProgress(req.sessionId, assistantMsg.id, {
-            status: 'error',
-            error: (e as Error).message || 'Frame extraction failed'
-          })
-          sessions.updateMessage(req.sessionId, assistantMsg.id, { status: 'error' })
-          return assistantMsg.id
-        }
-        req.inputFramesDir = framesDir
-        // Drop the image input (video wins): clear the local that feeds
-        // buildArgs. `existingInputs` is already empty (spliced at line ~1831),
-        // so only `initImage` needs clearing.
-        initImage = undefined
-        // Video input → the output is a .avi (→ .mp4). Image input → .png.
-        seedvrVideo = true
+        sessions.updateMessage(req.sessionId, assistantMsg.id, { status: 'error' })
+        return assistantMsg.id
       }
-      // upscale_factor + vsr_temporal_chunk_size from the merged descriptors
+      seedvrVideo = hasVideo
+      // upscale_factor + window_size from the merged descriptors; null
+      // defaults → undefined → the --dgl-arg is omitted and the template
+      // default applies (window_size: 5 image / 1 video).
       req.upscaleFactor = posNum(sampling.upscale_factor?.default)
-      req.vsrTemporalChunkSize = posNum(sampling.vsr_temporal_chunk_size?.default)
+      req.windowSize = posNum(sampling.window_size?.default)
     }
 
     // Wan2.2 VACE: a video-file input becomes the --control-video frames
     // directory — extract at 8 fps (the guide's V2V pattern) into
-    // data/tmp/<sessionId>/frames-<random-id>/. Mirrors the seedvr_upscale
-    // extraction above: same progress/error surfacing, partial-dir cleanup,
-    // and debug.cleanup retention. The extracted dir lives in the
-    // handler-local vaceFramesDir (never req.inputFramesDir — that would
-    // emit a spurious --input-frames) and is carried onto the activeGens
-    // entry for stop-time cleanup. req.videoInputPath stays set: emission
-    // reads only req.controlVideoPath, and persistence already captured the
-    // source video.
+    // data/tmp/<sessionId>/frames-<random-id>/, with the same progress/error
+    // surfacing, partial-dir cleanup, and debug.cleanup retention. The
+    // extracted dir lives in the handler-local vaceFramesDir and is carried
+    // onto the activeGens entry for stop-time cleanup. req.videoInputPath
+    // stays set: emission reads only req.controlVideoPath, and persistence
+    // already captured the source video.
     let vaceFramesDir: string | undefined
     if (req.diffusionType === 'wan2_2_vace' && sampling.control_video.show === true && req.videoInputPath && existsSync(req.videoInputPath)) {
       sendProgress(req.sessionId, assistantMsg.id, {
@@ -3007,8 +2993,8 @@ export function registerIpc(): void {
       // emits --control-net + --control-image + (optional) --control-strength.
       controlNet: controlNetSpawn,
       initImage,
-      // extracted frames directory (--input-frames; seedvr_upscale video input)
-      inputFramesDir: req.inputFramesDir,
+      // DGL template path (--script; seedvr_upscale only, resolved above)
+      dglScript,
       // inpaint/outpaint mask — always set together with initImage (main
       // never emits --mask without --init-img)
       mask: maskPath,
@@ -3096,12 +3082,6 @@ export function registerIpc(): void {
               image: { path: finalPath, name: basename(finalPath) },
               durationMs
             })
-            // seedvr_upscale video input: delete the extracted frames dir
-            // (intermediate artifact; a 30 s 1080p clip ≈ 1–3 GB of PNGs).
-            // Gated on application.json debug.cleanup (default true).
-            if (req.inputFramesDir && cleanupEnabled()) {
-              rmSync(req.inputFramesDir, { recursive: true, force: true })
-            }
             // wan2_2_vace video input: delete the extracted control-video
             // frames dir (intermediate artifact). Gated on debug.cleanup.
             if (vaceFramesDir && cleanupEnabled()) {
@@ -3117,11 +3097,6 @@ export function registerIpc(): void {
         log.error(`[gen] generation failed (session ${req.sessionId}): ${message}`)
         activeGens.delete(req.sessionId)
         sessions.updateMessage(req.sessionId, assistantMsg.id, { status: 'error' })
-        // seedvr_upscale video input: delete the extracted frames dir even on
-        // failure (intermediate artifact). Gated on application.json debug.cleanup.
-        if (req.inputFramesDir && cleanupEnabled()) {
-          rmSync(req.inputFramesDir, { recursive: true, force: true })
-        }
         // wan2_2_vace video input: delete the extracted control-video frames
         // dir even on failure (intermediate artifact). Gated on debug.cleanup.
         if (vaceFramesDir && cleanupEnabled()) {
@@ -3134,7 +3109,7 @@ export function registerIpc(): void {
       }
     })
 
-    activeGens.set(req.sessionId, { gen, sessionId: req.sessionId, messageId: assistantMsg.id, inputFramesDir: req.inputFramesDir, vaceFramesDir })
+    activeGens.set(req.sessionId, { gen, sessionId: req.sessionId, messageId: assistantMsg.id, vaceFramesDir })
     return assistantMsg.id
   })
 
@@ -3145,12 +3120,6 @@ export function registerIpc(): void {
     // exited while the entry stays alive (gen:state accuracy) — stopping
     // then must be a no-op, never a spurious 'stopped' event mid-conversion.
     if (entry.gen.child.exitCode !== null || entry.gen.child.signalCode !== null) return
-    // seedvr_upscale video input: clean up extracted frames on stop
-    // (intermediate artifact; a 30 s 1080p clip ≈ 1–3 GB of PNGs).
-    // Gated on application.json debug.cleanup (default true).
-    if (entry.inputFramesDir && cleanupEnabled()) {
-      rmSync(entry.inputFramesDir, { recursive: true, force: true })
-    }
     // wan2_2_vace video input: clean up extracted control-video frames on stop.
     if (entry.vaceFramesDir && cleanupEnabled()) {
       rmSync(entry.vaceFramesDir, { recursive: true, force: true })

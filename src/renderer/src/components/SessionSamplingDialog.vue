@@ -51,7 +51,7 @@ const merged = computed<SamplingDefaults | null>(() => {
 
 // Row visibility: the descriptor's `show` flag gates the session-override row
 // (defaults still apply even when the row is hidden).
-const show = (key: 'steps' | 'high_steps' | 'cfg' | 'high_cfg' | 'strength' | 'sampler' | 'high_sampler' | 'scheduler' | 'flow_shift' | 'frames' | 'frame_rate' | 'upscale' | 'upscaler_steps' | 'model_args' | 'upscale_factor' | 'vsr_temporal_chunk_size'): boolean =>
+const show = (key: 'steps' | 'high_steps' | 'cfg' | 'high_cfg' | 'strength' | 'sampler' | 'high_sampler' | 'scheduler' | 'flow_shift' | 'frames' | 'frame_rate' | 'upscale' | 'upscaler_steps' | 'model_args' | 'upscale_factor' | 'window_size'): boolean =>
   merged.value?.[key]?.show ?? false
 
 const draft = reactive<SessionSamplingOverride>({
@@ -72,7 +72,7 @@ const draft = reactive<SessionSamplingOverride>({
   modelArgs: '',
   args: '',
   upscale_factor: null,
-  vsr_temporal_chunk_size: null
+  window_size: null
 })
 
 // ---------- seed ----------
@@ -128,7 +128,7 @@ function save(): void {
   // --model-args at spawn); a non-empty trimmed string is preserved.
   out.modelArgs = (draft.modelArgs?.trim() || null)
   out.upscale_factor = nz(draft.upscale_factor)
-  out.vsr_temporal_chunk_size = nz(draft.vsr_temporal_chunk_size)
+  out.window_size = nz(draft.window_size)
   // Universal args: '' / null ⇒ nothing appended at spawn; a non-empty
   // trimmed string is preserved (main splits it into tokens).
   out.args = (draft.args?.trim() || null)
@@ -191,7 +191,7 @@ onMounted(async () => {
     // null ⇒ an empty field (empty = explicit "none": no --model-args flag).
     draft.modelArgs = m.model_args?.default ?? ''
     draft.upscale_factor = m.upscale_factor?.default ?? null
-    draft.vsr_temporal_chunk_size = m.vsr_temporal_chunk_size?.default ?? null
+    draft.window_size = m.window_size?.default ?? null
     // Universal args: session-only (never a sampling.json field) — prefill
     // from the saved session override; absent ⇒ an empty field.
     draft.args = sessionsStore.active?.inputs?.sampling?.args ?? ''
@@ -304,12 +304,12 @@ function reset(): void {
           <span>Upscale factor</span>
           <input v-model.number="draft.upscale_factor" type="number" min="1" step="1" />
         </label>
-        <p v-if="show('upscale_factor')" class="faint">Upscale factor: positive integer (output = input × factor). Required by SeedVR2.</p>
-        <label v-if="show('vsr_temporal_chunk_size')" class="kv-row">
-          <span>Temporal chunk size</span>
-          <input v-model.number="draft.vsr_temporal_chunk_size" type="number" min="1" step="4" />
+        <p v-if="show('upscale_factor')" class="faint">Upscale factor: output = input × factor. Defaults to 2.</p>
+        <label v-if="show('window_size')" class="kv-row">
+          <span>Window size</span>
+          <input v-model.number="draft.window_size" type="number" min="1" step="1" placeholder="(template default)" />
         </label>
-        <p v-if="show('vsr_temporal_chunk_size')" class="faint">Temporal chunk size: frames processed together (1, 5, 9, 13, …). 1 = least memory.</p>
+        <p v-if="show('window_size')" class="faint">Window size: frames processed together. 1 = frame-by-frame, least memory. 5, 9, 13… include temporal context. Empty = template default (5 image / 1 video).</p>
         <label class="kv-row">
           <span>Seed</span>
           <input

@@ -720,7 +720,7 @@ export interface SamplingChannel {
 
 /** One sampling.json per-diffusion_type entry (descriptor shape). */
 export interface SamplingDefaults {
-  /** generation mode: 'img_gen' (default, no -M flag), 'vid_gen' (-M vid_gen), or 'seedvr_upscale' (-M vid_upscale) */
+  /** generation mode: 'img_gen' (default, no -M flag), 'vid_gen' (-M vid_gen), or 'seedvr_upscale' (-M dgl) */
   mode: 'img_gen' | 'vid_gen' | 'seedvr_upscale'
   /** how the model file is passed to sd-cli: 'standalone' (default) passes
    *  weights-only files via `--diffusion-model`, with conditioners/VAE as
@@ -800,10 +800,10 @@ export interface SamplingDefaults {
   /** arbitrary key=value model args — `--model-args`; `null` ⇒ omit the flag
    *  (sd-cli default); `show` gates the per-session override row */
   model_args: SamplingField<string | null>
-  /** SeedVR2 upscale factor — `--upscale-factor` (seedvr_upscale only) */
+  /** SeedVR2 upscale factor — `--dgl-arg factor=` (seedvr_upscale only) */
   upscale_factor: SamplingField<number | null>
-  /** SeedVR2 temporal chunk size — `--vsr-temporal-chunk-size` (seedvr_upscale only) */
-  vsr_temporal_chunk_size: SamplingField<number | null>
+  /** SeedVR2 DGL window size — `--dgl-arg window_size=` (seedvr_upscale only); null ⇒ template default (5 image / 1 video) */
+  window_size: SamplingField<number | null>
 }
 
 export type SamplingConfig = Record<string, SamplingDefaults>
@@ -854,10 +854,10 @@ export interface SamplingOverrideValues {
    *  appended after all app-emitted flags (user args win on duplicates).
    *  ''/null ⇒ nothing appended */
   args?: string | null
-  /** SeedVR2 upscale factor (--upscale-factor); null/absent ⇒ omit the flag */
+  /** SeedVR2 upscale factor (--dgl-arg factor=); null/absent ⇒ omit the arg */
   upscale_factor?: number | null
-  /** SeedVR2 temporal chunk size (--vsr-temporal-chunk-size); null/absent ⇒ omit */
-  vsr_temporal_chunk_size?: number | null
+  /** SeedVR2 DGL window size (--dgl-arg window_size=); null/absent ⇒ template default */
+  window_size?: number | null
 }
 
 /**
@@ -906,7 +906,7 @@ export const FALLBACK_SAMPLING: SamplingDefaults = {
   control_net: { show: false },
   model_args: { show: false, default: null },
   upscale_factor: { show: false, default: null },
-  vsr_temporal_chunk_size: { show: false, default: null }
+  window_size: { show: false, default: null }
 }
 
 /** Merge flat scalar overrides into a descriptor record (shared semantics). */
@@ -966,7 +966,7 @@ export function applySamplingOverrides(
     out.model_args = { ...out.model_args, default: trimmed ? trimmed : null }
   }
   if (o.upscale_factor !== undefined) out.upscale_factor = { ...out.upscale_factor, default: o.upscale_factor }
-  if (o.vsr_temporal_chunk_size !== undefined) out.vsr_temporal_chunk_size = { ...out.vsr_temporal_chunk_size, default: o.vsr_temporal_chunk_size }
+  if (o.window_size !== undefined) out.window_size = { ...out.window_size, default: o.window_size }
   return out
 }
 
@@ -1348,7 +1348,7 @@ export interface GenerationRecord {
   upscale?: boolean
   upscalerSteps?: number | null
   upscaleFactor?: number | null
-  vsrTemporalChunkSize?: number | null
+  windowSize?: number | null
   modelArgs?: string
   /** resolved fixed seed (undefined ⇒ random this run) */
   seed?: number | null
@@ -1968,14 +1968,12 @@ export interface GenerationRequest {
   endImagePath?: string
   /** reference video frame directories (--ref-video; repeatable, MiniMax-H3 Ref2VA) */
   videoReferencePaths?: string[]
-  /** generation mode: 'vid_gen' ⇒ `-M vid_gen` + the video flags, or 'seedvr_upscale' ⇒ `-M vid_upscale`; absent ⇒ img_gen */
+  /** generation mode: 'vid_gen' ⇒ `-M vid_gen` + the video flags, or 'seedvr_upscale' ⇒ `-M dgl` + `--script`/`--dgl-arg`; absent ⇒ img_gen */
   genMode?: 'vid_gen' | 'seedvr_upscale'
-  /** extracted frames directory (--input-frames; seedvr_upscale video input) */
-  inputFramesDir?: string
-  /** SeedVR2 upscale factor (--upscale-factor); null/absent ⇒ omit the flag */
+  /** SeedVR2 upscale factor (--dgl-arg factor=); null/absent ⇒ omit the arg */
   upscaleFactor?: number | null
-  /** SeedVR2 temporal chunk size (--vsr-temporal-chunk-size); null/absent ⇒ omit */
-  vsrTemporalChunkSize?: number | null
+  /** SeedVR2 DGL window size (--dgl-arg window_size=); null/absent ⇒ template default (5 image / 1 video) */
+  windowSize?: number | null
   /** source video file path (seedvr_upscale; display + main-process validation) */
   videoInputPath?: string
   /** video frame count (--video-frames); null/absent ⇒ no flag (sd-cli default 1) */

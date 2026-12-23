@@ -1084,7 +1084,7 @@
       "video_input": {"show": true, "max": 1, "accepts": ["*.mp4", "*.mov", "*.avi"]},
       "video_reference": {"show": true, "max": 1},
       "frames": {"show": false, "max": 0, "default": 0},
-      "frame_rate": {"show": true, "max": 999, "default": 24},
+      "frame_rate": {"show": true, "max": 999, "default": null},
       "strength": {"show": false, "default": null},
       "steps": {"show": false, "default": 0},
       "high_steps": {"show": false, "default": 0},
@@ -1108,7 +1108,7 @@
       "control_net": {"show": false},
       "model_args": {"show": false, "default": null},
       "upscale_factor": {"show": true, "default": 2},
-      "vsr_temporal_chunk_size": {"show": true, "default": 5},
+      "window_size": {"show": true, "default": null},
       "positive_prompt": {"show": true, "required": false}
     },
     "pixart_sigma": {

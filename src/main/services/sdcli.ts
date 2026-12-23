@@ -50,8 +50,8 @@ export interface SdCliPaths {
   /** inpaint/outpaint mask — emitted as `--mask` when set; main never sets
    *  `mask` without `initImage` (masks apply to img2img-style runs only) */
   mask?: string
-  /** extracted frames directory — emitted as `--input-frames` (seedvr_upscale) */
-  inputFramesDir?: string
+  /** resolved DGL template path — emitted as `--script` (seedvr_upscale only) */
+  dglScript?: string
   /**
    * Per-session LoRA config; omitted entirely when the session's mode is
    * 'off' (or unset) — neither flag is emitted then. LoRA SELECTION is
@@ -147,56 +147,57 @@ export function buildArgs(req: GenerationRequest, p: SdCliPaths): string[] {
   // default img_gen).
   const args: string[] = []
   if (req.genMode === 'vid_gen') args.push('-M', 'vid_gen')
-  // SeedVR2 seedvr_upscale — a minimal flag set (seedvr2.md): no prompt,
-  // no steps/cfg/sampler, no width/height. The input is EITHER an image
-  // (--init-img) OR an extracted frames directory (--input-frames);
-  // gen:start enforces the XOR.
-  // The sd-cli flag is `-M vid_upscale` (the CLI-level mode name).
+  // SeedVR2 seedvr_upscale — DGL-only (seedvr2.md: "Currently supported only
+  // through dgl"). The bundled template is parameterized by --dgl-arg; the app
+  // overrides every var the run depends on with an absolute path or value.
+  // 3B vs 7B Sharp is selected by dit_path (the resolved model file), not by
+  // a separate template. No prompt, no steps/cfg/sampler, no width/height.
   if (req.genMode === 'seedvr_upscale') {
-    args.push('-M', 'vid_upscale')
-    args.push(
-      p.modelBehavior === 'all_in_one' ? '--model' : '--diffusion-model',
-      p.model
-    )
-    // VAE companion (seedvr2_ema_vae_fp16.safetensors)
-    for (const item of p.vae ?? []) {
-      const flag = item.useAs.trim().replace(/^-+/, '')
-      if (flag) args.push(`--${flag}`, item.path)
-    }
-    // Input: image OR video frames (mutually exclusive — gen:start guard)
-    if (p.initImage) args.push('--init-img', p.initImage)
-    if (p.inputFramesDir) args.push('--input-frames', p.inputFramesDir)
-    // Upscale factor (required by sd-cli; positive integer)
+    // Fail loudly instead of letting the template fall back to its relative
+    // default paths (models/diffusion_models/..., resolved from cwd: dataRoot()).
+    if (!p.dglScript) throw new Error('SeedVR2: no DGL script resolved')
+    args.push('-M', 'dgl', '--script', p.dglScript)
+    args.push('--dgl-arg', `dit_path=${p.model}`)
+    const vae = p.vae?.[0]
+    if (!vae) throw new Error('SeedVR2: VAE not resolved')
+    args.push('--dgl-arg', `vae_path=${vae.path}`)
+    const input = p.initImage ?? req.videoInputPath
+    if (input) args.push('--dgl-arg', `input_path=${input}`)
+    args.push('--dgl-arg', `output_path=${p.output}`)
+    args.push('--dgl-arg', `seed=${isValidSeed(req.seed) ? Math.floor(req.seed) : randomSeed()}`)
+    // factor / window_size / fps are integer-typed template vars
+    // (# @input {"type":"integer"}; fps exists in the video template only);
+    // posNum() admits floats (e.g. a 23.976 fps override), so floor before
+    // emitting — a fractional value would fail the DGL type check.
     if (typeof req.upscaleFactor === 'number' && req.upscaleFactor > 0) {
-      args.push('--upscale-factor', String(req.upscaleFactor))
+      args.push('--dgl-arg', `factor=${Math.floor(req.upscaleFactor)}`)
     }
-    // Temporal chunk size + FPS: video only (seedvr2.md: "No FPS or temporal
-    // chunk setting is needed for an image"). Gated on inputFramesDir so an
-    // image-only run (--init-img) never emits them.
-    if (p.inputFramesDir) {
-      if (typeof req.vsrTemporalChunkSize === 'number' && req.vsrTemporalChunkSize > 0) {
-        args.push('--vsr-temporal-chunk-size', String(req.vsrTemporalChunkSize))
-      }
-      if (typeof req.frameRate === 'number' && req.frameRate > 0) {
-        args.push('--fps', String(req.frameRate))
-      }
+    if (typeof req.windowSize === 'number' && req.windowSize > 0) {
+      args.push('--dgl-arg', `window_size=${Math.floor(req.windowSize)}`)
     }
-    // Seed (fixed or random — same pattern as the general path)
-    args.push('--seed', String(isValidSeed(req.seed) ? Math.floor(req.seed) : randomSeed()))
+    // fps is video-only: the image template has no fps var. Verified
+    // against runtime 1248: the template passes fps_num = fps to
+    // video::load unconditionally, so a non-zero fps RE-TIMES the source
+    // (a 30 fps clip came out at 24 fps) — emit the explicit descriptor
+    // value when one is resolved, and fps=0 (container timing preserved)
+    // otherwise, never the template's 24 fps default.
+    if (!p.initImage && req.videoInputPath) {
+      args.push('--dgl-arg', `fps=${typeof req.frameRate === 'number' && req.frameRate > 0 ? Math.floor(req.frameRate) : 0}`)
+    }
     // Performance flags (Settings → Performance) — same call the general path
-    // makes at line 414. Gated on req.performance.enabled by the caller.
+    // makes. Phase 0 step 6 confirmed dgl mode accepts them (--check with
+    // --flash-attn auto passes). Gated on req.performance.enabled by the caller.
     pushPerformanceArgs(args, req.performance)
     // Universal args — free-form sd-cli CLI string from the session's sampling
     // override (the dialog's "Args" row). Parsed into whitespace-separated
-    // tokens and appended after every app-emitted flag (before --output), so
-    // a user token wins on duplicates. Empty/omitted ⇒ nothing appended.
+    // tokens and appended after every app-emitted flag, so a user token wins
+    // on duplicates. Empty/omitted ⇒ nothing appended.
     const extraArgs = req.args?.trim()
     if (extraArgs) {
       for (const token of extraArgs.split(/\s+/)) {
         if (token) args.push(token)
       }
     }
-    args.push('--output', p.output)
     return args
   }
   args.push(

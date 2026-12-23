@@ -58,6 +58,7 @@ import { confirm } from '../confirm'
 import { saveMediaFileAs } from '../saveMediaFile'
 import type { AudioConvertFormat } from '@shared/types'
 import ImageFromPath from './ImageFromPath.vue'
+import VideoFromPath from './VideoFromPath.vue'
 import DownloadProgress from './DownloadProgress.vue'
 import ModelPickerDialog from './ModelPickerDialog.vue'
 import ResolutionSelectorDialog from './ResolutionSelectorDialog.vue'
@@ -2024,8 +2025,9 @@ function clearVideoInput(): void {
   videoInputPath.value = ''
 }
  // Attach a *generated* video (from a prior vid_gen run) to the video-input
-// slot (--input-frames for SeedVR2, extracted to --control-video frames for
-// wan2_2_vace). Mirrors the addVideoInput() XOR guard: SeedVR2-only — if an
+// slot (read directly by the SeedVR2 DGL template; extracted to
+// --control-video frames for wan2_2_vace). Mirrors the addVideoInput() XOR
+// guard: SeedVR2-only — if an
 // image input is already attached, reject the video with the same "one
 // input type" warning. VACE accepts both, in either attach order.
 async function attachGeneratedVideoAsInput(path: string): Promise<void> {
@@ -3836,8 +3838,13 @@ function fmtBytes(n: number): string {
             <span class="input-badge">end</span>
             <button class="icon remove" title="Remove" @click="clearEndImage()">×</button>
           </div>
-          <div v-if="videoInputPath" class="ref-thumb chip" :title="videoInputPath">
-            <span class="chip-label mono">▶ {{ mediaBaseName(videoInputPath) }}</span>
+          <!-- Video to upscale (SeedVR2) / VACE control video: a poster-frame
+               thumbnail (ffmpeg preview frame) instead of the text chip, so the
+               attached source is visible at a glance. The filename stays in
+               the title tooltip; the remove × rides on the thumbnail. -->
+          <div v-if="videoInputPath" class="ref-thumb" :title="videoInputPath">
+            <VideoFromPath :path="videoInputPath" :alt="'video input'" :max="72" />
+            <span class="input-badge">video</span>
             <button class="icon remove" title="Remove" @click="clearVideoInput()">×</button>
           </div>
           <!-- Repeatable reference-channel chips: one per path, sticky like

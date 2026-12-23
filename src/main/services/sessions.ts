@@ -271,9 +271,9 @@ export function createSessionsService(): SessionsService {
       const uf = num(patch.sampling.upscale_factor)
       if (uf !== undefined && uf > 0) dst.upscale_factor = uf
       else if (patch.sampling.upscale_factor !== undefined) dst.upscale_factor = null
-      const tcs = num(patch.sampling.vsr_temporal_chunk_size)
-      if (tcs !== undefined && tcs > 0) dst.vsr_temporal_chunk_size = tcs
-      else if (patch.sampling.vsr_temporal_chunk_size !== undefined) dst.vsr_temporal_chunk_size = null
+      const ws = num(patch.sampling.window_size)
+      if (ws !== undefined && ws > 0) dst.window_size = ws
+      else if (patch.sampling.window_size !== undefined) dst.window_size = null
       const sd = patch.sampling.seed
       // Seed: a finite integer in [0, SEED_MAX] stores as a fixed seed
       // (floored); null / undefined / anything else drops the key — absent =
