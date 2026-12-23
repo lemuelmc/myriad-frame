@@ -65,6 +65,16 @@ const cropW = ref(0)
 const cropH = ref(0)
 const cropX = ref(0)
 const cropY = ref(0)
+// Verbatim display text for the crop W/H inputs, decoupled from the numeric
+// cropW/cropH model. The numeric model is clamped ([16, natural]) and fed
+// to setCropBoxData() on every keystroke, so binding `:value` straight to
+// it rewrote the input mid-typing (type `1` → clamped to `16` → the `6`
+// lands in `166` / the field snaps back). The text refs hold exactly what
+// the user typed; only the numeric model / cropper see the clamped value,
+// and the text is re-synced from the box on blur or from external `crop`
+// events while the input is not focused.
+const cropWText = ref('')
+const cropHText = ref('')
 // Persistent aspect lock for the crop box. The ratio is STORED when the
 // lock is switched on (Reset restores the free-ratio initial box, so the
 // ratio cannot be recomputed from cropW/cropH at re-assertion time).
@@ -74,6 +84,21 @@ const cropLockRatio = ref<number | null>(null)
 // ---------- output plane ----------
 const outW = ref(0)
 const outH = ref(0)
+// Verbatim display text for the output W/H inputs, decoupled from the
+// numeric outW/outH model — the same fight as the crop inputs: the edited
+// field is written verbatim, but a linked counterpart recompute, a preset
+// click, or a preview drag would rewrite a `:value="outW"` binding
+// mid-typing (and `:value` with a NaN model renders inconsistently). Only
+// the counterpart's text is re-synced on edit; both are re-synced on
+// external changes (preset / Use crop size / preview drag / blur).
+const outWText = ref('')
+const outHText = ref('')
+
+/** Re-sync both output display texts from the numeric model (NaN → ''). */
+function syncOutTexts(): void {
+  outWText.value = Number.isFinite(outW.value) ? String(outW.value) : ''
+  outHText.value = Number.isFinite(outH.value) ? String(outH.value) : ''
+}
 const outLock = ref(true)
 // Temporary Shift-linking for the output fields / preview drag, tracked
 // on the window (a keyup after focus leaves an input would be missed on
@@ -183,6 +208,8 @@ function syncCropFromData(): void {
   cropH.value = Math.round(data.height)
   cropX.value = Math.round(data.x)
   cropY.value = Math.round(data.y)
+  cropWText.value = String(cropW.value)
+  cropHText.value = String(cropH.value)
 }
 
 /** Cropperjs `crop` event handler — re-syncs the crop plane only. */
@@ -210,6 +237,10 @@ watch(
     cropY.value = 0
     outW.value = 0
     outH.value = 0
+    cropWText.value = ''
+    cropHText.value = ''
+    outWText.value = ''
+    outHText.value = ''
     cropLock.value = false
     cropLockRatio.value = null
     outLock.value = true
@@ -259,6 +290,7 @@ function onCropperReady(): void {
   syncCropFromData()
   outW.value = clampOutputDim(cropW.value)
   outH.value = clampOutputDim(cropH.value)
+  syncOutTexts()
   trackOutRatio()
   seedZoomFromCanvas()
   ready.value = true
@@ -282,7 +314,12 @@ function cropNaturalBounds(): { w: number; h: number } | null {
 
 /** Apply a typed crop width to the box (locked: width only, height re-derived). */
 function onCropWidthInput(e: Event): void {
-  const raw = parseInt((e.target as HTMLInputElement).value, 10)
+  const input = e.target as HTMLInputElement
+  // Keep the field exactly as typed — the numeric model is clamped below,
+  // and binding the input to it would rewrite the DOM value mid-keystroke
+  // (typing `1` clamps to `16`, so the next keystroke lands in `166`).
+  cropWText.value = input.value
+  const raw = parseInt(input.value, 10)
   if (!cropper || cropW.value === 0) return
   const bounds = cropNaturalBounds()
   if (!bounds) return
@@ -291,11 +328,21 @@ function onCropWidthInput(e: Event): void {
   const next = clampCropDim(Number.isNaN(raw) ? cropW.value : raw, bounds.w)
   cropW.value = next
   cropper.setCropBoxData({ width: next * k })
+  // Locked: the library re-derives the height — mirror it into the
+  // counterpart text so it doesn't go stale until blur.
+  if (cropLock.value) {
+    const data = cropper.getData(true)
+    cropH.value = Math.round(data.height)
+    cropHText.value = String(cropH.value)
+  }
 }
 
 /** Apply a typed crop height to the box (locked: height only, width re-derived). */
 function onCropHeightInput(e: Event): void {
-  const raw = parseInt((e.target as HTMLInputElement).value, 10)
+  const input = e.target as HTMLInputElement
+  // Keep the field exactly as typed — see onCropWidthInput.
+  cropHText.value = input.value
+  const raw = parseInt(input.value, 10)
   if (!cropper || cropH.value === 0) return
   const bounds = cropNaturalBounds()
   if (!bounds) return
@@ -304,6 +351,13 @@ function onCropHeightInput(e: Event): void {
   const next = clampCropDim(Number.isNaN(raw) ? cropH.value : raw, bounds.h)
   cropH.value = next
   cropper.setCropBoxData({ height: next * k })
+  // Locked: the library re-derives the width — mirror it into the
+  // counterpart text so it doesn't go stale until blur.
+  if (cropLock.value) {
+    const data = cropper.getData(true)
+    cropW.value = Math.round(data.width)
+    cropWText.value = String(cropW.value)
+  }
 }
 
 /** On blur, re-sync both crop inputs from the box (the library clamps oversized writes). */
@@ -332,12 +386,14 @@ function toggleCropLock(): void {
 function pickPreset(p: ResolutionEntry): void {
   outW.value = p.width
   outH.value = p.height
+  syncOutTexts()
   trackOutRatio()
 }
 
 function useCropSize(): void {
   outW.value = clampOutputDim(cropW.value)
   outH.value = clampOutputDim(cropH.value)
+  syncOutTexts()
   trackOutRatio()
 }
 
@@ -349,25 +405,39 @@ function useCropSize(): void {
  * pair's own ratio and clamped. A NaN pre-edit pair skips the recompute.
  */
 function onOutWidthInput(e: Event): void {
+  const input = e.target as HTMLInputElement
+  // Keep the edited field exactly as typed (even a half-typed `1` of `16`,
+  // or an emptied field) — the numeric model below may hold NaN, and a
+  // `:value` binding to it would rewrite the DOM value mid-keystroke.
+  outWText.value = input.value
   const prevW = outW.value
   const prevH = outH.value
-  const raw = parseInt((e.target as HTMLInputElement).value, 10)
+  const raw = parseInt(input.value, 10)
   outW.value = Number.isNaN(raw) ? NaN : raw
   if (effectiveOutLock.value && Number.isFinite(outW.value)) {
     const next = linkedOutputDim(outW.value, 'width', prevW, prevH)
-    if (next !== null) outH.value = next
+    if (next !== null) {
+      outH.value = next
+      outHText.value = String(next)
+    }
   }
   trackOutRatio()
 }
 
 function onOutHeightInput(e: Event): void {
+  const input = e.target as HTMLInputElement
+  // Keep the edited field exactly as typed — see onOutWidthInput.
+  outHText.value = input.value
   const prevW = outW.value
   const prevH = outH.value
-  const raw = parseInt((e.target as HTMLInputElement).value, 10)
+  const raw = parseInt(input.value, 10)
   outH.value = Number.isNaN(raw) ? NaN : raw
   if (effectiveOutLock.value && Number.isFinite(outH.value)) {
     const next = linkedOutputDim(outH.value, 'height', prevW, prevH)
-    if (next !== null) outW.value = next
+    if (next !== null) {
+      outW.value = next
+      outWText.value = String(next)
+    }
   }
   trackOutRatio()
 }
@@ -402,6 +472,7 @@ function onOutInputBlur(axis: 'width' | 'height'): void {
       outH.value = clampOutputDim(Math.round(outW.value / lastOutRatio.value))
     }
   }
+  syncOutTexts()
   trackOutRatio()
   clearShiftHeld()
 }
@@ -619,9 +690,13 @@ function onPreviewHandleMove(e: PointerEvent): void {
   const deltaPx = e.clientX - dragStart.x
   const newW = clampOutputDim(Math.round(dragStart.outW + deltaPx / dragStart.scale))
   outW.value = newW
+  outWText.value = String(newW)
   if (outLock.value || e.shiftKey) {
     const linked = linkedOutputDim(newW, 'width', dragStart.outW, dragStart.outH)
-    if (linked !== null) outH.value = linked
+    if (linked !== null) {
+      outH.value = linked
+      outHText.value = String(linked)
+    }
   }
   trackOutRatio()
 }
@@ -677,7 +752,7 @@ if (typeof window !== 'undefined') {
             <span>Width</span>
             <input
               ref="cropWInput"
-              :value="cropW"
+              :value="cropWText"
               type="number"
               :min="16"
               @input="onCropWidthInput($event)"
@@ -688,7 +763,7 @@ if (typeof window !== 'undefined') {
             <span>Height</span>
             <input
               ref="cropHInput"
-              :value="cropH"
+              :value="cropHText"
               type="number"
               :min="16"
               @input="onCropHeightInput($event)"
@@ -709,7 +784,7 @@ if (typeof window !== 'undefined') {
             <span>Width</span>
             <input
               ref="outWInput"
-              :value="outW"
+              :value="outWText"
               type="number"
               :min="OUTPUT_MIN"
               :max="OUTPUT_MAX"
@@ -721,7 +796,7 @@ if (typeof window !== 'undefined') {
             <span>Height</span>
             <input
               ref="outHInput"
-              :value="outH"
+              :value="outHText"
               type="number"
               :min="OUTPUT_MIN"
               :max="OUTPUT_MAX"
