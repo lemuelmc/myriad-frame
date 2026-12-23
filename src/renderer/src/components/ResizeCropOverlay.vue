@@ -13,33 +13,31 @@ import { useAppStore } from '../stores/app'
 import { useResizeStore } from '../stores/resize'
 import { baseName } from '../search'
 import { toast } from '../toast'
-import {
-  OUTPUT_MIN,
-  OUTPUT_MAX,
-  aspectMismatch,
-  clampCropDim,
-  clampOutputDim,
-  linkedOutputDim,
-  naturalToContainerK
-} from './cropMath'
+import { CROP_MAX, clampFrameDim, linkedDim } from './cropMath'
 
 /**
  * Full-screen non-destructive image resize / crop editor
- * (plans/image-resize-crop.md, dual-size rework in
+ * (plans/image-resize-crop.md, frame model in
  * plans/resize-crop-dual-size.md). Driven by the `resize` Pinia store;
  * mounted once in App.vue. The ORIGINAL picked file is never modified —
  * Save produces a NEW PNG under data/tmp/resize/ via `resize:save` and the
  * store records it.
  *
- * Two independent size planes:
- *  - Crop plane: the crop box (natural px), dragged by hand, Shift-drag to
- *    lock the aspect for one drag, or a persistent lock toggle. Output
- *    size never moves the box.
- *  - Output plane: the size of the saved PNG, set by presets, custom W/H,
- *    a lock toggle, or dragging the preview's corner handle. Dragging the
- *    crop box never changes the output size.
- * One unified save pipeline: native-resolution `getCroppedCanvas()`, then
- * a plain `drawImage` onto an outW×outH canvas when the sizes differ.
+ * Single-frame model — the crop box IS the output frame:
+ *  - Frame size: `cropW` / `cropH` are the output dimensions. Drag the box,
+ *    type W/H, click a preset, or drag the preview's corner handle — every
+ *    control edits the same pair, and the saved PNG is always rendered at
+ *    exactly cropW × cropH.
+ *  - Image size: the mouse wheel (or the +/− tools) zooms only the subject
+ *    image — scroll up makes it larger, scroll down smaller. Zoom never
+ *    changes the frame's size or position.
+ *  - Image position: middle-click drag pans the image inside the frame.
+ * The frame is measured in fixed "frame units" (see `frameK` in the crop
+ * section): one frame unit always maps to the same number of container
+ * pixels, independent of the current zoom, so `cropW`/`cropH` never drift
+ * when the image zooms or pans.
+ * One unified save pipeline: `getCroppedCanvas()` at the frame's current
+ * position/scale, then a plain `drawImage` onto a cropW × cropH canvas.
  */
 
 const appStore = useAppStore()
@@ -47,6 +45,13 @@ const store = useResizeStore()
 
 const imgEl = ref<HTMLImageElement | null>(null)
 let cropper: Cropper | null = null
+// Set by `onZoomEvent` and consumed by the first `crop` event that follows
+// (the render the zoom triggers). That render fires a `crop` event, but
+// the frame did not move — only the displayed image scaled. The flag
+// tells `onCropEvent` to skip re-syncing the frame plane for that one
+// event, so zooming never rewrites the crop W/H (or position) inputs.
+// See `onZoomEvent` for why the frame's readout would otherwise drift.
+let suppressNextCropSync = false
 // Reactive mirror of `cropper !== null` — the cropper instance itself is a
 // plain module-scope object (non-reactive), so the Save button's computed
 // needs this flag to re-evaluate once the instance is created.
@@ -57,71 +62,51 @@ const src = ref('')
 /** Natural size of the loaded image (for the header chip / hints). */
 const natural = ref({ w: 0, h: 0 })
 
-// ---------- crop plane ----------
-// Natural-image coordinates from `getData(true)` on every `crop` event.
-// cropX/cropY exist so position-only changes (pan, face-dragging the box)
-// fire the preview watcher even though the dimensions don't change.
+// ---------- frame plane ----------
+// cropW / cropH are the FRAME (output) dimensions, in frame units —
+// container pixels divided by the fixed `frameK` captured at ready time.
+// They never change on zoom or pan: zoom rescales only the image, pan
+// moves only the image. cropX / cropY are the frame's origin in frame
+// units too; they are tracked so position-only changes (box face-drag)
+// still fire the preview watcher.
 const cropW = ref(0)
 const cropH = ref(0)
 const cropX = ref(0)
 const cropY = ref(0)
+// Fixed container-px-per-frame-unit scale for this image. Captured once
+// in `onCropperReady` from the initial (container-fit) canvas data, so
+// the frame's frame-unit readout is stable at every zoom level.
+let frameK = 0
 // Verbatim display text for the crop W/H inputs, decoupled from the numeric
-// cropW/cropH model. The numeric model is clamped ([16, natural]) and fed
-// to setCropBoxData() on every keystroke, so binding `:value` straight to
-// it rewrote the input mid-typing (type `1` → clamped to `16` → the `6`
+// cropW/cropH model. The numeric model is clamped ([16, 4096]) and fed to
+// setCropBoxData() on every keystroke, so binding `:value` straight to it
+// rewrote the input mid-typing (type `1` → clamped to `16` → the `6`
 // lands in `166` / the field snaps back). The text refs hold exactly what
 // the user typed; only the numeric model / cropper see the clamped value,
 // and the text is re-synced from the box on blur or from external `crop`
 // events while the input is not focused.
 const cropWText = ref('')
 const cropHText = ref('')
-// Persistent aspect lock for the crop box. The ratio is STORED when the
-// lock is switched on (Reset restores the free-ratio initial box, so the
-// ratio cannot be recomputed from cropW/cropH at re-assertion time).
+/** Persistent aspect lock for the frame (free by default). */
 const cropLock = ref(false)
 const cropLockRatio = ref<number | null>(null)
-
-// ---------- output plane ----------
-const outW = ref(0)
-const outH = ref(0)
-// Verbatim display text for the output W/H inputs, decoupled from the
-// numeric outW/outH model — the same fight as the crop inputs: the edited
-// field is written verbatim, but a linked counterpart recompute, a preset
-// click, or a preview drag would rewrite a `:value="outW"` binding
-// mid-typing (and `:value` with a NaN model renders inconsistently). Only
-// the counterpart's text is re-synced on edit; both are re-synced on
-// external changes (preset / Use crop size / preview drag / blur).
-const outWText = ref('')
-const outHText = ref('')
-
-/** Re-sync both output display texts from the numeric model (NaN → ''). */
-function syncOutTexts(): void {
-  outWText.value = Number.isFinite(outW.value) ? String(outW.value) : ''
-  outHText.value = Number.isFinite(outH.value) ? String(outH.value) : ''
-}
-const outLock = ref(true)
-// Temporary Shift-linking for the output fields / preview drag, tracked
-// on the window (a keyup after focus leaves an input would be missed on
-// the input itself). Effective lock = outLock || shiftHeld.
+// Temporary Shift-linking for the frame fields / preview drag, tracked on
+// the window (a keyup after focus leaves an input would be missed on the
+// input itself). Effective lock = cropLock || shiftHeld.
 const shiftHeld = ref(false)
-const draggingOutput = ref(false)
-// Last known-good output ratio (w/h), captured whenever both fields are
+const draggingFrame = ref(false)
+// Last known-good frame ratio (w/h), captured whenever both fields are
 // finite. A NaN field's old value is overwritten by NaN, so the ratio
 // cannot be recovered from the current pair when healing on blur.
-const lastOutRatio = ref<number | null>(null)
+const lastCropRatio = ref<number | null>(null)
 
-function trackOutRatio(): void {
-  if (
-    Number.isFinite(outW.value) &&
-    Number.isFinite(outH.value) &&
-    outW.value > 0 &&
-    outH.value > 0
-  ) {
-    lastOutRatio.value = outW.value / outH.value
+function trackCropRatio(): void {
+  if (Number.isFinite(cropW.value) && Number.isFinite(cropH.value) && cropW.value > 0 && cropH.value > 0) {
+    lastCropRatio.value = cropW.value / cropH.value
   }
 }
 
-/** Live preview data URL — the two-step pipeline rendered at outW×outH. */
+/** Live preview data URL — the frame rendered at cropW × cropH. */
 const previewSrc = ref('')
 /** Zoom readout: the `zoom` event's ratio (or the ready/Reset seed). */
 const zoomPct = ref(0)
@@ -136,25 +121,20 @@ const multi = computed(() => total.value > 1)
 const saveLabel = computed(() => (multi.value ? 'Save & Next' : 'Save'))
 const canSave = computed(() => src.value !== '' && ready.value)
 
-// The preset whose dimensions exactly match the current output pair
+// The preset whose dimensions exactly match the current frame pair
 // (first match wins) — a computed, never stored, so it cannot drift
 // across preset clicks, numeric edits, and handle drags.
 const presetName = computed(() => {
-  if (!Number.isFinite(outW.value) || !Number.isFinite(outH.value)) return ''
-  return presets.value.find((p) => p.width === outW.value && p.height === outH.value)?.name ?? ''
+  if (!Number.isFinite(cropW.value) || !Number.isFinite(cropH.value)) return ''
+  return presets.value.find((p) => p.width === cropW.value && p.height === cropH.value)?.name ?? ''
 })
 
-const effectiveOutLock = computed(() => outLock.value || shiftHeld.value)
-const stretchWarning = computed(() =>
-  aspectMismatch(outW.value, outH.value, cropW.value, cropH.value)
-)
+const effectiveCropLock = computed(() => cropLock.value || shiftHeld.value)
 
 // Input refs for the focused-input guard in onCropEvent and the blur
 // re-syncs — checked by element identity.
 const cropWInput = ref<HTMLInputElement | null>(null)
 const cropHInput = ref<HTMLInputElement | null>(null)
-const outWInput = ref<HTMLInputElement | null>(null)
-const outHInput = ref<HTMLInputElement | null>(null)
 const previewImg = ref<HTMLImageElement | null>(null)
 
 /** Resolve when the <img> has decoded its current src (or failed). */
@@ -194,38 +174,63 @@ function seedZoomFromCanvas(): void {
 }
 
 /**
- * Sync the crop-plane refs from the cropper's natural-coordinate crop
- * box. Guarded by the focused-input rule: skip the write while either
- * crop numeric input is focused, so a writeback's own `crop` event
- * cannot clobber a mid-keystroke value.
+ * Sync the frame-plane refs from the cropper's crop box, measured in
+ * FRAME units: container px divided by the fixed `frameK` captured at
+ * ready time. Because `frameK` never changes with zoom, the frame's
+ * W/H (and origin) stay stable at every zoom level — zoom rescales only
+ * the image, pan moves only the image, and this re-sync only runs for
+ * genuine box changes (see `onCropEvent`). Guarded by the focused-input
+ * rule: skip the write while either crop numeric input is focused, so a
+ * writeback's own `crop` event cannot clobber a mid-keystroke value.
  */
 function syncCropFromData(): void {
-  if (!cropper) return
+  if (!cropper || !frameK) return
   const active = document.activeElement
   if (active === cropWInput.value || active === cropHInput.value) return
-  const data = cropper.getData(true)
-  cropW.value = Math.round(data.width)
-  cropH.value = Math.round(data.height)
-  cropX.value = Math.round(data.x)
-  cropY.value = Math.round(data.y)
+  const box = cropper.getCropBoxData()
+  if (!box || !Number.isFinite(box.width) || !Number.isFinite(box.height)) return
+  cropW.value = Math.round(box.width / frameK)
+  cropH.value = Math.round(box.height / frameK)
+  cropX.value = Math.round(box.left / frameK)
+  cropY.value = Math.round(box.top / frameK)
   cropWText.value = String(cropW.value)
   cropHText.value = String(cropH.value)
 }
 
-/** Cropperjs `crop` event handler — re-syncs the crop plane only. */
+/** Cropperjs `crop` event handler — re-syncs the frame plane only. */
 function onCropEvent(event: Cropper.CropEvent): void {
   void event
+  // The first `crop` event after a zoom is the zoom's own render, not a
+  // box change (see onZoomEvent) — consume the suppression flag and keep
+  // the frame plane exactly as it was. Pans (`move()`) fire `crop`
+  // synchronously too: the frame's size is unchanged, only the image
+  // moved, so re-syncing is harmless (the frame-unit size reads back
+  // identical) and the preview watcher is scheduled via `schedulePreview`.
+  if (suppressNextCropSync) {
+    suppressNextCropSync = false
+    return
+  }
   syncCropFromData()
+  schedulePreview()
 }
 
 function onZoomEvent(event: Cropper.ZoomEvent): void {
+  // Cropper.js zooms ONLY the displayed image: `zoomTo()` rescales
+  // `canvasData` and leaves the crop box fixed in container pixels. The
+  // render that follows fires a `crop` event — the frame itself did not
+  // change, so flag it and let `onCropEvent` skip the re-sync for that
+  // one event. The frame W/H inputs stay exactly as the user set them;
+  // only the zoom readout and the live preview change.
+  suppressNextCropSync = true
   zoomPct.value = Math.round(event.detail.ratio * 100)
+  schedulePreview()
 }
 
 /** Tear down + rebuild the cropper instance for the current queue item. */
 watch(
   () => (store.open ? (current.value?.path ?? null) : null),
   async (path) => {
+    suppressNextCropSync = false
     cropper?.destroy()
     cropper = null
     ready.value = false
@@ -235,19 +240,15 @@ watch(
     cropH.value = 0
     cropX.value = 0
     cropY.value = 0
-    outW.value = 0
-    outH.value = 0
+    frameK = 0
     cropWText.value = ''
     cropHText.value = ''
-    outWText.value = ''
-    outHText.value = ''
     cropLock.value = false
     cropLockRatio.value = null
-    outLock.value = true
-    lastOutRatio.value = null
+    lastCropRatio.value = null
     previewSrc.value = ''
     shiftHeld.value = false
-    draggingOutput.value = false
+    draggingFrame.value = false
     if (!path) return
     src.value = await window.api.imageFromPath(path)
     await nextTick()
@@ -277,93 +278,141 @@ watch(
 function onCropperReady(): void {
   if (!cropper) return
   // The box is already cropped at init (autoCrop: true, autoCropArea: 1),
-  // so the initial box covers the full canvas. Seed both planes from it —
-  // the outW/outH seed is one-time: subsequent `crop` events update only
-  // the crop plane. The seed passes through the output clamp immediately
-  // (a 6000 px-wide image seeds outW = 4096, not 6000).
+  // so the initial box covers the full canvas. Capture the FIXED
+  // container-px-per-frame-unit scale from the initial (container-fit)
+  // canvas data: frameK = canvasWidth / naturalWidth, i.e. one frame
+  // unit is the initial displayed px of one natural px. Every subsequent
+  // frame measurement divides by this constant, so the frame W/H readout
+  // is stable at every zoom level. The seed passes through the frame
+  // clamp immediately (a 6000 px-wide image seeds cropW = 4096).
+  const canvasData = cropper.getCanvasData()
+  frameK =
+    canvasData && Number.isFinite(canvasData.width) && Number.isFinite(canvasData.naturalWidth) && canvasData.naturalWidth
+      ? canvasData.width / canvasData.naturalWidth
+      : 0
   cropLock.value = false
   cropLockRatio.value = null
-  outLock.value = true
   previewSrc.value = ''
   shiftHeld.value = false
-  draggingOutput.value = false
+  draggingFrame.value = false
+  lastCropRatio.value = null
   syncCropFromData()
-  outW.value = clampOutputDim(cropW.value)
-  outH.value = clampOutputDim(cropH.value)
-  syncOutTexts()
-  trackOutRatio()
+  if (Number.isFinite(cropW.value) && cropW.value > CROP_MAX) cropW.value = CROP_MAX
+  if (Number.isFinite(cropH.value) && cropH.value > CROP_MAX) cropH.value = CROP_MAX
+  if (cropW.value > 0 && cropH.value > 0) {
+    if (cropLock.value) cropper.setAspectRatio(cropW.value / cropH.value)
+    applyFrameSize(cropW.value, cropH.value)
+  }
+  cropWText.value = String(cropW.value)
+  cropHText.value = String(cropH.value)
+  trackCropRatio()
   seedZoomFromCanvas()
   ready.value = true
+  schedulePreview()
 }
 
 // ---------- crop plane wiring ----------
 
-/** Natural bounds for crop clamps — `getCanvasData()` swaps axes on a 90° rotate. */
-function cropNaturalBounds(): { w: number; h: number } | null {
-  if (!cropper) return null
-  const canvasData = cropper.getCanvasData()
-  if (
-    !canvasData ||
-    !Number.isFinite(canvasData.naturalWidth) ||
-    !Number.isFinite(canvasData.naturalHeight)
-  )
-    return null
-  if (!canvasData.naturalWidth || !canvasData.naturalHeight) return null
-  return { w: canvasData.naturalWidth, h: canvasData.naturalHeight }
+/**
+ * Push a frame-unit size into the cropper's box. `frameK` is the fixed
+ * container-px-per-frame-unit scale (captured at ready time), so the
+ * written container px never depend on the current zoom. When the frame
+ * is locked, only the edited axis is passed — the library re-derives the
+ * other from `options.aspectRatio`.
+ */
+function applyFrameSize(width?: number, height?: number): void {
+  if (!cropper || !frameK) return
+  const data: { width?: number; height?: number } = {}
+  if (Number.isFinite(width)) data.width = (width as number) * frameK
+  if (Number.isFinite(height)) data.height = (height as number) * frameK
+  if (!data.width && !data.height) return
+  cropper.setCropBoxData(data)
 }
 
-/** Apply a typed crop width to the box (locked: width only, height re-derived). */
+/**
+ * Raw DOM-event handlers for the frame fields. The edited field is
+ * written verbatim (NaN stays NaN for empty / non-numeric input — never
+ * coerced to 0, so the Save-time validation stays reachable); when the
+ * effective lock is on, the counterpart is recomputed from the pre-edit
+ * pair's own ratio and clamped. A NaN pre-edit pair skips the recompute.
+ * The box is written through `applyFrameSize` so the frame moves with
+ * the typed value at any zoom level.
+ */
 function onCropWidthInput(e: Event): void {
   const input = e.target as HTMLInputElement
-  // Keep the field exactly as typed — the numeric model is clamped below,
-  // and binding the input to it would rewrite the DOM value mid-keystroke
-  // (typing `1` clamps to `16`, so the next keystroke lands in `166`).
+  // Keep the edited field exactly as typed (even a half-typed `1` of `16`,
+  // or an emptied field) — the numeric model below may hold NaN, and a
+  // `:value` binding to it would rewrite the DOM value mid-keystroke.
   cropWText.value = input.value
+  const prevW = cropW.value
+  const prevH = cropH.value
   const raw = parseInt(input.value, 10)
-  if (!cropper || cropW.value === 0) return
-  const bounds = cropNaturalBounds()
-  if (!bounds) return
-  const k = naturalToContainerK(cropper.getImageData())
-  if (k === null) return
-  const next = clampCropDim(Number.isNaN(raw) ? cropW.value : raw, bounds.w)
-  cropW.value = next
-  cropper.setCropBoxData({ width: next * k })
-  // Locked: the library re-derives the height — mirror it into the
-  // counterpart text so it doesn't go stale until blur.
-  if (cropLock.value) {
-    const data = cropper.getData(true)
-    cropH.value = Math.round(data.height)
-    cropHText.value = String(cropH.value)
+  cropW.value = Number.isNaN(raw) ? NaN : raw
+  if (effectiveCropLock.value && Number.isFinite(cropW.value)) {
+    const next = linkedDim(cropW.value, 'width', prevW, prevH)
+    if (next !== null) {
+      cropH.value = next
+      cropHText.value = String(next)
+    }
   }
+  applyFrameSize(Number.isFinite(cropW.value) ? cropW.value : undefined)
+  trackCropRatio()
 }
 
-/** Apply a typed crop height to the box (locked: height only, width re-derived). */
 function onCropHeightInput(e: Event): void {
   const input = e.target as HTMLInputElement
-  // Keep the field exactly as typed — see onCropWidthInput.
+  // Keep the edited field exactly as typed — see onCropWidthInput.
   cropHText.value = input.value
+  const prevW = cropW.value
+  const prevH = cropH.value
   const raw = parseInt(input.value, 10)
-  if (!cropper || cropH.value === 0) return
-  const bounds = cropNaturalBounds()
-  if (!bounds) return
-  const k = naturalToContainerK(cropper.getImageData())
-  if (k === null) return
-  const next = clampCropDim(Number.isNaN(raw) ? cropH.value : raw, bounds.h)
-  cropH.value = next
-  cropper.setCropBoxData({ height: next * k })
-  // Locked: the library re-derives the width — mirror it into the
-  // counterpart text so it doesn't go stale until blur.
-  if (cropLock.value) {
-    const data = cropper.getData(true)
-    cropW.value = Math.round(data.width)
-    cropWText.value = String(cropW.value)
+  cropH.value = Number.isNaN(raw) ? NaN : raw
+  if (effectiveCropLock.value && Number.isFinite(cropH.value)) {
+    const next = linkedDim(cropH.value, 'height', prevW, prevH)
+    if (next !== null) {
+      cropW.value = next
+      cropWText.value = String(next)
+    }
   }
+  applyFrameSize(undefined, Number.isFinite(cropH.value) ? cropH.value : undefined)
+  trackCropRatio()
 }
 
-/** On blur, re-sync both crop inputs from the box (the library clamps oversized writes). */
-function onCropInputBlur(): void {
-  syncCropFromData()
+/**
+ * Blur healing: a finite out-of-range value is clamped into [16, 4096]
+ * and written to the box; a NaN field is healed from the untouched
+ * counterpart only when the lock is on (and the counterpart is usable).
+ * With the lock off (or both fields NaN) the NaN is deliberately left
+ * in place — that is what keeps the Save-time "Enter a valid width and
+ * height" toast reachable for an emptied field.
+ */
+function onCropInputBlur(axis: 'width' | 'height'): void {
+  if (axis === 'width') {
+    if (Number.isFinite(cropW.value)) {
+      cropW.value = clampFrameDim(cropW.value)
+      applyFrameSize(cropW.value)
+    } else if (cropLock.value && Number.isFinite(cropH.value) && cropH.value > 0 && lastCropRatio.value !== null) {
+      cropW.value = clampFrameDim(Math.round(cropH.value * lastCropRatio.value))
+      applyFrameSize(cropW.value)
+    }
+  } else {
+    if (Number.isFinite(cropH.value)) {
+      cropH.value = clampFrameDim(cropH.value)
+      applyFrameSize(undefined, cropH.value)
+    } else if (cropLock.value && Number.isFinite(cropW.value) && cropW.value > 0 && lastCropRatio.value !== null) {
+      cropH.value = clampFrameDim(Math.round(cropW.value / lastCropRatio.value))
+      applyFrameSize(undefined, cropH.value)
+    }
+  }
+  syncCropTexts()
+  trackCropRatio()
   clearShiftHeld()
+}
+
+/** Re-sync both crop display texts from the numeric model (NaN → ''). */
+function syncCropTexts(): void {
+  cropWText.value = Number.isFinite(cropW.value) ? String(cropW.value) : ''
+  cropHText.value = Number.isFinite(cropH.value) ? String(cropH.value) : ''
 }
 
 function toggleCropLock(): void {
@@ -371,7 +420,7 @@ function toggleCropLock(): void {
   // Capture the current box in container coordinates BEFORE setAspectRatio()
   // — it re-anchors (and re-centers) the box, so re-applying only the size
   // would silently move it. The capture and the re-apply use the same
-  // coordinate space, so no `k` conversion is needed.
+  // coordinate space, so no `frameK` conversion is needed.
   const box = cropper.getCropBoxData()
   if (!box || !box.width || !box.height) return
   const turningOn = !cropLock.value
@@ -381,100 +430,19 @@ function toggleCropLock(): void {
   cropper.setCropBoxData({ left: box.left, top: box.top, width: box.width, height: box.height })
 }
 
-// ---------- output plane wiring ----------
-
+/** Presets set the frame size directly (clamped to [16, 4096]). */
 function pickPreset(p: ResolutionEntry): void {
-  outW.value = p.width
-  outH.value = p.height
-  syncOutTexts()
-  trackOutRatio()
-}
-
-function useCropSize(): void {
-  outW.value = clampOutputDim(cropW.value)
-  outH.value = clampOutputDim(cropH.value)
-  syncOutTexts()
-  trackOutRatio()
-}
-
-/**
- * Raw DOM-event handlers for the output fields. The edited field is
- * written verbatim (NaN stays NaN for empty / non-numeric input — never
- * coerced to 0, so the Save-time validation stays reachable); when the
- * effective lock is on, the counterpart is recomputed from the pre-edit
- * pair's own ratio and clamped. A NaN pre-edit pair skips the recompute.
- */
-function onOutWidthInput(e: Event): void {
-  const input = e.target as HTMLInputElement
-  // Keep the edited field exactly as typed (even a half-typed `1` of `16`,
-  // or an emptied field) — the numeric model below may hold NaN, and a
-  // `:value` binding to it would rewrite the DOM value mid-keystroke.
-  outWText.value = input.value
-  const prevW = outW.value
-  const prevH = outH.value
-  const raw = parseInt(input.value, 10)
-  outW.value = Number.isNaN(raw) ? NaN : raw
-  if (effectiveOutLock.value && Number.isFinite(outW.value)) {
-    const next = linkedOutputDim(outW.value, 'width', prevW, prevH)
-    if (next !== null) {
-      outH.value = next
-      outHText.value = String(next)
-    }
+  cropW.value = clampFrameDim(p.width)
+  cropH.value = clampFrameDim(p.height)
+  syncCropTexts()
+  trackCropRatio()
+  // Locked: re-point the library's aspect ratio at the preset pair
+  // first, so its widthChanged re-derivation lands on the preset height.
+  if (cropLock.value) {
+    cropLockRatio.value = cropW.value / cropH.value
+    cropper?.setAspectRatio(cropLockRatio.value)
   }
-  trackOutRatio()
-}
-
-function onOutHeightInput(e: Event): void {
-  const input = e.target as HTMLInputElement
-  // Keep the edited field exactly as typed — see onOutWidthInput.
-  outHText.value = input.value
-  const prevW = outW.value
-  const prevH = outH.value
-  const raw = parseInt(input.value, 10)
-  outH.value = Number.isNaN(raw) ? NaN : raw
-  if (effectiveOutLock.value && Number.isFinite(outH.value)) {
-    const next = linkedOutputDim(outH.value, 'height', prevW, prevH)
-    if (next !== null) {
-      outW.value = next
-      outWText.value = String(next)
-    }
-  }
-  trackOutRatio()
-}
-
-/**
- * Blur healing: a finite out-of-range value is clamped into [16, 4096];
- * a NaN field is healed from the untouched counterpart only when the
- * effective lock is on (and the counterpart is usable). With the lock
- * off (or both fields NaN) the NaN is deliberately left in place — that
- * is what keeps the Save-time "Enter a valid width and height" toast
- * reachable for an emptied field.
- */
-function onOutInputBlur(axis: 'width' | 'height'): void {
-  if (axis === 'width') {
-    if (Number.isFinite(outW.value)) outW.value = clampOutputDim(outW.value)
-    else if (
-      outLock.value &&
-      Number.isFinite(outH.value) &&
-      outH.value > 0 &&
-      lastOutRatio.value !== null
-    ) {
-      outW.value = clampOutputDim(Math.round(outH.value * lastOutRatio.value))
-    }
-  } else {
-    if (Number.isFinite(outH.value)) outH.value = clampOutputDim(outH.value)
-    else if (
-      outLock.value &&
-      Number.isFinite(outW.value) &&
-      outW.value > 0 &&
-      lastOutRatio.value !== null
-    ) {
-      outH.value = clampOutputDim(Math.round(outW.value / lastOutRatio.value))
-    }
-  }
-  syncOutTexts()
-  trackOutRatio()
-  clearShiftHeld()
+  applyFrameSize(cropW.value, cropH.value)
 }
 
 /** Window-level Shift tracker — keyup after focus leaves an input must not be missed. */
@@ -572,44 +540,45 @@ function endPan(): void {
   window.removeEventListener('mouseup', endPan)
 }
 
-// ---------- two-step output pipeline ----------
+// ---------- frame output pipeline ----------
 
 /**
- * Native-resolution crop, then (only when the target differs from the
- * returned canvas's actual size) a plain `drawImage` onto a fresh
- * outW×outH canvas. Compares against the returned canvas, not the
- * rounded cropW/cropH state.
+ * Render the frame's current content at exactly cropW × cropH:
+ * `getCroppedCanvas()` at the frame's current position/scale, then (only
+ * when the returned canvas differs from the frame size) a plain
+ * `drawImage` onto a fresh cropW × cropH canvas. Compares against the
+ * returned canvas, not the rounded cropW/cropH state.
  */
-function buildOutputCanvas(outWpx: number, outHpx: number): HTMLCanvasElement | null {
+function buildFrameCanvas(): HTMLCanvasElement | null {
   if (!cropper) return null
+  const w = clampFrameDim(cropW.value)
+  const h = clampFrameDim(cropH.value)
   const cropCanvas = cropper.getCroppedCanvas({ imageSmoothingQuality: 'high' })
   if (!cropCanvas) return null
-  if (cropCanvas.width === outWpx && cropCanvas.height === outHpx) return cropCanvas
+  if (cropCanvas.width === w && cropCanvas.height === h) return cropCanvas
   const canvas = document.createElement('canvas')
-  canvas.width = outWpx
-  canvas.height = outHpx
+  canvas.width = w
+  canvas.height = h
   const ctx = canvas.getContext('2d')
   if (!ctx) return null
   ctx.imageSmoothingEnabled = true
   ctx.imageSmoothingQuality = 'high'
-  ctx.drawImage(cropCanvas, 0, 0, outWpx, outHpx)
+  ctx.drawImage(cropCanvas, 0, 0, w, h)
   return canvas
 }
 
 /** Produce the processed PNG for the current image and persist it. */
 async function saveCurrent(): Promise<string | null> {
   if (!src.value) return null
-  // Non-finite (NaN, e.g. an empty field — the output handlers keep NaN
+  // Non-finite (NaN, e.g. an empty field — the frame handlers keep NaN
   // rather than coercing to 0) or <= 0 → toast and abort. Finite
   // out-of-range values (> 4096) are silently clamped, matching the old
   // saveCurrent() behavior.
-  if (!Number.isFinite(outW.value) || !Number.isFinite(outH.value) || outW.value <= 0 || outH.value <= 0) {
+  if (!Number.isFinite(cropW.value) || !Number.isFinite(cropH.value) || cropW.value <= 0 || cropH.value <= 0) {
     toast('Enter a valid width and height', 'error')
     return null
   }
-  const w = clampOutputDim(outW.value)
-  const h = clampOutputDim(outH.value)
-  const canvas = buildOutputCanvas(w, h)
+  const canvas = buildFrameCanvas()
   if (!canvas) {
     toast('Processing failed — adjust and try again', 'error')
     return null
@@ -640,71 +609,78 @@ function cancel(): void {
 }
 
 // ---------- debounced live preview ----------
-// Single watcher on the crop plane (incl. position) + the output plane.
-// Not `cropend`: pointer-up only — rotate / zoom / numeric edits /
-// "Full image" never fire it. During a preview-handle drag the watcher
-// returns early (draggingOutput) and the preview box tracks the live
-// outW/outH via CSS `aspect-ratio` instead of re-rendering per frame.
+// The preview is the frame rendered at cropW × cropH, so it refreshes on
+// every frame change AND on every zoom / pan (the frame's content
+// changes even though its size does not). `onCropEvent` and
+// `onZoomEvent` schedule it directly; the watcher covers numeric edits
+// and handle drags. During a handle drag the watcher returns early and
+// the preview box tracks the live cropW/cropH via CSS `aspect-ratio`
+// instead of re-rendering per frame.
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 
 function regeneratePreview(): void {
-  if (draggingOutput.value) return
+  if (draggingFrame.value) return
   if (!cropper || !ready.value) return
-  const w = clampOutputDim(outW.value)
-  const h = clampOutputDim(outH.value)
-  const canvas = buildOutputCanvas(w, h)
+  const canvas = buildFrameCanvas()
   previewSrc.value = canvas ? canvas.toDataURL('image/png') : ''
 }
 
+function schedulePreview(): void {
+  if (draggingFrame.value) return
+  if (previewTimer) clearTimeout(previewTimer)
+  previewTimer = setTimeout(regeneratePreview, 200)
+}
+
 watch(
-  [cropW, cropH, cropX, cropY, outW, outH],
+  [cropW, cropH, cropX, cropY],
   () => {
-    if (draggingOutput.value) return
-    if (previewTimer) clearTimeout(previewTimer)
-    previewTimer = setTimeout(regeneratePreview, 200)
+    schedulePreview()
   },
   { immediate: false }
 )
 
 // ---------- preview corner-handle drag ----------
-// Resizes the OUTPUT by dragging the preview's bottom-right handle. The
-// display scale (displayedWidth / outW) is read ONCE at drag start, so
+// Resizes the FRAME by dragging the preview's bottom-right handle. The
+// display scale (displayedWidth / cropW) is read ONCE at drag start, so
 // the mapping is a constant px-per-px rate even when a width/height cap
-// makes the live scale drift. Linked (outLock || Shift) → horizontal
-// delta drives outW and outH follows from the start-of-drag ratio;
-// unlinked → only outW changes.
-let dragStart: { x: number; scale: number; outW: number; outH: number } | null = null
+// makes the live scale drift. Linked (cropLock || Shift) → horizontal
+// delta drives cropW and cropH follows from the start-of-drag ratio;
+// unlinked → only cropW changes.
+let dragStart: { x: number; scale: number; cropW: number; cropH: number } | null = null
 
 function onPreviewHandleDown(e: PointerEvent): void {
-  if (!previewImg.value || !Number.isFinite(outW.value) || !Number.isFinite(outH.value)) return
+  if (!previewImg.value || !Number.isFinite(cropW.value) || !Number.isFinite(cropH.value)) return
   const rect = previewImg.value.getBoundingClientRect()
   if (!rect.width) return
-  dragStart = { x: e.clientX, scale: rect.width / outW.value, outW: outW.value, outH: outH.value }
-  draggingOutput.value = true
+  dragStart = { x: e.clientX, scale: rect.width / cropW.value, cropW: cropW.value, cropH: cropH.value }
+  draggingFrame.value = true
   ;(e.target as Element).setPointerCapture(e.pointerId)
   e.preventDefault()
 }
 
 function onPreviewHandleMove(e: PointerEvent): void {
-  if (!dragStart || !draggingOutput.value) return
+  if (!dragStart || !draggingFrame.value) return
   const deltaPx = e.clientX - dragStart.x
-  const newW = clampOutputDim(Math.round(dragStart.outW + deltaPx / dragStart.scale))
-  outW.value = newW
-  outWText.value = String(newW)
-  if (outLock.value || e.shiftKey) {
-    const linked = linkedOutputDim(newW, 'width', dragStart.outW, dragStart.outH)
+  const newW = clampFrameDim(Math.round(dragStart.cropW + deltaPx / dragStart.scale))
+  cropW.value = newW
+  cropWText.value = String(newW)
+  if (cropLock.value || e.shiftKey) {
+    const linked = linkedDim(newW, 'width', dragStart.cropW, dragStart.cropH)
     if (linked !== null) {
-      outH.value = linked
-      outHText.value = String(linked)
+      cropH.value = linked
+      cropHText.value = String(linked)
     }
   }
-  trackOutRatio()
+  if (Number.isFinite(cropW.value) && Number.isFinite(cropH.value)) {
+    applyFrameSize(cropW.value, cropH.value)
+  }
+  trackCropRatio()
 }
 
 function endPreviewHandleDrag(e: PointerEvent): void {
   if (!dragStart) return
   dragStart = null
-  draggingOutput.value = false
+  draggingFrame.value = false
   try {
     ;(e.target as Element).releasePointerCapture(e.pointerId)
   } catch {
@@ -715,6 +691,7 @@ function endPreviewHandleDrag(e: PointerEvent): void {
 
 onBeforeUnmount(() => {
   if (previewTimer) clearTimeout(previewTimer)
+  suppressNextCropSync = false
   cropper?.destroy()
   cropper = null
   ready.value = false
@@ -745,7 +722,7 @@ if (typeof window !== 'undefined') {
         <div v-else class="rz-error">Could not load this image — use Skip to add it as-is.</div>
       </div>
       <div class="rz-side">
-        <!-- Crop plane -->
+        <!-- Frame (output) size -->
         <div class="rz-section">Crop size</div>
         <div class="rz-dims">
           <label class="rz-field">
@@ -755,8 +732,9 @@ if (typeof window !== 'undefined') {
               :value="cropWText"
               type="number"
               :min="16"
+              :max="CROP_MAX"
               @input="onCropWidthInput($event)"
-              @blur="onCropInputBlur()"
+              @blur="onCropInputBlur('width')"
             />
           </label>
           <label class="rz-field">
@@ -766,8 +744,9 @@ if (typeof window !== 'undefined') {
               :value="cropHText"
               type="number"
               :min="16"
+              :max="CROP_MAX"
               @input="onCropHeightInput($event)"
-              @blur="onCropInputBlur()"
+              @blur="onCropInputBlur('height')"
             />
           </label>
         </div>
@@ -777,54 +756,17 @@ if (typeof window !== 'undefined') {
         </label>
         <div class="rz-hint-text">Drag the box to resize. Hold Shift while dragging to lock the ratio for that drag.</div>
 
-        <!-- Output plane -->
-        <div class="rz-section">Output size</div>
-        <div class="rz-dims">
-          <label class="rz-field">
-            <span>Width</span>
-            <input
-              ref="outWInput"
-              :value="outWText"
-              type="number"
-              :min="OUTPUT_MIN"
-              :max="OUTPUT_MAX"
-              @input="onOutWidthInput($event)"
-              @blur="onOutInputBlur('width')"
-            />
-          </label>
-          <label class="rz-field">
-            <span>Height</span>
-            <input
-              ref="outHInput"
-              :value="outHText"
-              type="number"
-              :min="OUTPUT_MIN"
-              :max="OUTPUT_MAX"
-              @input="onOutHeightInput($event)"
-              @blur="onOutInputBlur('height')"
-            />
-          </label>
-        </div>
-        <label class="rz-lock">
-          <input v-model="outLock" type="checkbox" />
-          <span>Lock output aspect ratio</span>
-        </label>
-        <div class="rz-hint-text">Hold Shift while typing to link the fields temporarily.</div>
-        <div class="rz-actions">
-          <button class="rz-btn" type="button" @click="useCropSize()">Use crop size</button>
-        </div>
-        <div v-if="stretchWarning" class="rz-warn">Output will be stretched</div>
         <div v-if="previewSrc" class="rz-preview-wrap">
           <div class="rz-preview">
             <img
               ref="previewImg"
               :src="previewSrc"
               alt="Preview"
-              :style="draggingOutput ? { aspectRatio: `${outW} / ${outH}` } : undefined"
+              :style="draggingFrame ? { aspectRatio: `${cropW} / ${cropH}` } : undefined"
             />
             <div
               class="rz-handle"
-              title="Drag to resize output"
+              title="Drag to resize frame"
               @pointerdown="onPreviewHandleDown($event)"
               @pointermove="onPreviewHandleMove($event)"
               @pointerup="endPreviewHandleDrag($event)"
@@ -863,7 +805,8 @@ if (typeof window !== 'undefined') {
           <button type="button" title="Full image" @click="fullImage()">Full image</button>
           <button type="button" title="Reset crop" @click="resetCrop()">Reset</button>
         </div>
-        <div class="rz-hint-text">Zoom: {{ zoomPct }}% · Scroll over the image to zoom</div>
+        <div class="rz-hint-text">Zoom: {{ zoomPct }}% · Scroll over the image to zoom the image in or out</div>
+        <div class="rz-hint-text">Middle-drag to move the image inside the frame</div>
         <div v-if="natural.w" class="rz-hint-text">Source: {{ natural.w }}×{{ natural.h }}</div>
       </div>
     </div>
