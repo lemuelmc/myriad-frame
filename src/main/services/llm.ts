@@ -9,7 +9,8 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { CatalogEntry, HubConfig, LlmSystemPromptEntry } from '@shared/types'
+import type { CatalogEntry, HubConfig } from '@shared/types'
+import { matchDefaultSystemPrompt, matchLlmSystemPrompt } from '@shared/types'
 import { getAppRoot, loadHubConfig } from './config'
 import { getInitState } from './init'
 import { createModelsService } from './models'
@@ -32,7 +33,9 @@ export interface EffectiveLlm {
   provider: string
   /** the resolved catalog entry name (the GGUF file basename) */
   model: string
-  /** the resolved system prompt (settings override or the hub default) */
+  /** the resolved system prompt — the six-step chain in resolveSystemPrompt
+   *  (per-family settings override → legacy global → hub family entry →
+   *  settings 'default' entry → hub 'default' entry) */
   systemPrompt: string
   flashAttention: 'on' | 'off'
   kCache: string
@@ -54,30 +57,22 @@ const settings = createSettingsService()
 const models = createModelsService()
 
 
-/** Normalize a family name for matching: lowercase, no underscores (so
- *  `ace_step_1_5` matches `ace_step1_5` in either direction — the hub config
- *  and the catalog/session constants spell ACE-Step differently). */
-function normalizeFamily(s: string): string {
-  return s.toLowerCase().replace(/_/g, '')
-}
-
-/** True when a system_prompts entry's `family` (string or array) matches the
- *  request family (normalized comparison; any array member matches). */
-function entryFamilyMatches(entry: LlmSystemPromptEntry, family: string): boolean {
-  const want = normalizeFamily(family)
-  const fams = Array.isArray(entry.family) ? entry.family : [entry.family]
-  return fams.some((f) => typeof f === 'string' && normalizeFamily(f) === want)
-}
-
 /**
- * Resolve the system prompt for an enhance request: the settings override
- * (`settings.llm.systemPrompt`, non-empty) wins everything; else the first
- * `repo.llm.system_prompts` entry whose `for` matches the request target
- * (absent `for` = the plain enhance target) and whose `family` matches the
- * request family; else the `family: 'default'` fallback — matched in two
- * passes so a `lyric_gen` request never blanks out (first a default entry
- * WITH a matching `for`, else the default entry WITHOUT `for`). Empty string
- * → the `-sys` flag is omitted (existing behavior).
+ * Resolve the system prompt for an enhance request — the six-step chain
+ * (specificity rule):
+ * 1. per-family settings override (`settings.llm.systemPrompts[]`, first
+ *    match on `(family, target)`), 2. legacy global override
+ *    (`settings.llm.systemPrompt`, non-empty — legacy-compat only: the UI
+ *    nulls it on Save and migrates the value into a `default` family entry),
+ * 3. hub entry matching `(family, target)`, 4. settings `default` entry —
+ *    with `for`, then without (the unified global prompt, used only when no
+ *    family prompt is present), 5. hub `default` entries — with `for`, then
+ *    without, 6. empty string → the `-sys` flag is omitted (existing
+ *    behavior). Matching is normalized (`normalizeLlmFamily` — lowercase,
+ *    no underscores, so `ace_step_1_5` matches `ace_step1_5` in either
+ *    direction); the shared matchers skip entries whose `role` is not a
+ *    non-empty string or whose `family` is neither a string nor a string
+ *    array (defensive against hand-edited `settings.json` / hub overrides).
  */
 export function resolveSystemPrompt(
   family?: string,
@@ -86,31 +81,23 @@ export function resolveSystemPrompt(
 ): string {
   const h = hub ?? loadHubConfig()
   const s = settings.get().llm ?? {}
-  if (typeof s.systemPrompt === 'string' && s.systemPrompt.trim() !== '') {
-    return s.systemPrompt
-  }
-  const entries = h.repo.llm?.system_prompts ?? []
-  const wantFamily = family?.trim()
-  if (wantFamily) {
-    const match = entries.find(
-      (e) =>
-        (target ? e.for === target : e.for === undefined) &&
-        entryFamilyMatches(e, wantFamily)
-    )
-    if (match) return match.role
-  }
-  // Fallback: the 'default' family entry. Two passes so a lyric_gen request
-  // never blanks out — first a default entry WITH a matching `for`, else the
-  // default entry WITHOUT `for`.
-  const defaults = entries.filter(
-    (e) => typeof e.family === 'string' && e.family === 'default'
-  )
-  const withFor = target
-    ? defaults.find((e) => e.for === target)
-    : undefined
-  if (withFor) return withFor.role
-  const plainDefault = defaults.find((e) => e.for === undefined)
-  if (plainDefault) return plainDefault.role
+  const userEntries = Array.isArray(s.systemPrompts) ? s.systemPrompts : []
+  // 1. per-family user override — beats the global (specificity rule)
+  const userMatch = matchLlmSystemPrompt(userEntries, family, target)
+  if (userMatch?.role) return userMatch.role
+  // 2. legacy global override — still beats every hub entry (pre-upgrade
+  //    settings; the UI nulls it on Save once the default entry exists)
+  if (typeof s.systemPrompt === 'string' && s.systemPrompt.trim() !== '') return s.systemPrompt
+  const hubEntries = h.repo.llm?.system_prompts ?? []
+  // 3. hub family entry
+  const hubMatch = matchLlmSystemPrompt(hubEntries, family, target)
+  if (hubMatch?.role) return hubMatch.role
+  // 4. user 'default' entry — the unified global prompt — with for, then without
+  const userDefault = matchDefaultSystemPrompt(userEntries, target)
+  if (userDefault?.role) return userDefault.role
+  // 5. hub 'default' entries — with for, then without
+  const hubDefault = matchDefaultSystemPrompt(hubEntries, target)
+  if (hubDefault?.role) return hubDefault.role
   return ''
 }
 

@@ -621,6 +621,69 @@ export interface LlmSystemPromptEntry {
   role: string
 }
 
+/** Normalize a family name for matching: lowercase, no underscores (so
+ *  `ace_step_1_5` matches `ace_step1_5` in either direction — the hub config
+ *  and the catalog/session constants spell ACE-Step differently). */
+export function normalizeLlmFamily(s: string): string {
+  return s.toLowerCase().replace(/_/g, '')
+}
+
+/** True when a system_prompts entry's `family` (string or array) matches the
+ *  request family (normalized comparison; any array member matches).
+ *  Defensive against hand-edited settings: a non-string/array `family`
+ *  never matches. */
+export function llmEntryFamilyMatches(entry: LlmSystemPromptEntry, family: string): boolean {
+  if (!entry || typeof family !== 'string' || family.trim() === '') return false
+  const want = normalizeLlmFamily(family)
+  const fams: unknown[] = Array.isArray(entry.family) ? entry.family : [entry.family]
+  return fams.some((f) => typeof f === 'string' && normalizeLlmFamily(f) === want)
+}
+
+/** First entry matching `(family, target)` — `target` absent matches only
+ *  entries without a `for` discriminator; present matches only entries whose
+ *  `for` equals it. `undefined` when `family` is empty/absent. Entries with
+ *  a non-string/empty `role` or a malformed `family` are skipped. */
+export function matchLlmSystemPrompt(
+  entries: LlmSystemPromptEntry[],
+  family?: string,
+  target?: string
+): LlmSystemPromptEntry | undefined {
+  if (!Array.isArray(entries)) return undefined
+  const want = family?.trim()
+  if (!want) return undefined
+  return entries.find(
+    (e) =>
+      e != null &&
+      typeof e.role === 'string' &&
+      e.role.trim() !== '' &&
+      (target ? e.for === target : e.for === undefined) &&
+      llmEntryFamilyMatches(e, want)
+  )
+}
+
+/** The 'default'-family entry for a target — with-for pass, then without-for
+ *  pass; `family` matched via `llmEntryFamilyMatches(e, 'default')`
+ *  (normalized, array-tolerant — a superset of an exact
+ *  `e.family === 'default'` check, so plain-string entries behave
+ *  identically). Entries with a non-string/empty `role` or a malformed
+ *  `family` are skipped. */
+export function matchDefaultSystemPrompt(
+  entries: LlmSystemPromptEntry[],
+  target?: string
+): LlmSystemPromptEntry | undefined {
+  if (!Array.isArray(entries)) return undefined
+  const isUsable = (e: LlmSystemPromptEntry): boolean =>
+    e != null &&
+    typeof e.role === 'string' &&
+    e.role.trim() !== '' &&
+    llmEntryFamilyMatches(e, 'default')
+  if (target) {
+    const withFor = entries.find((e) => isUsable(e) && e.for === target)
+    if (withFor) return withFor
+  }
+  return entries.find((e) => isUsable(e) && e.for === undefined)
+}
+
 /** The hub.json repo.llm section (LLM prompt enhancer). Optional — older overrides lack it. */
 export interface HubLlmSection {
   /** family-aware system prompts (array of { family, role, for? } entries) */
@@ -1770,13 +1833,26 @@ export interface LlmModelSelection {
  * LLM prompt-enhancer settings (data/settings.json `llm`). Every field is
  * optional: absent keys inherit the hub default (`repo.llm.default` /
  * `repo.llm.system_prompts` — the family/target-resolved entry).
- * `systemPrompt: null` and a dropped key both mean "inherit the hub default".
+ *
+ * System-prompt resolution chain (specificity rule): per-family
+ * `systemPrompts` entry → legacy global `systemPrompt` → hub family entry →
+ * `default` entry in `systemPrompts` → hub `default` entry. `systemPrompt:
+ * null` and a dropped key both mean "inherit the hub default"; the UI nulls
+ * `systemPrompt` on every Save and migrates the value into a `default`
+ * family entry in `systemPrompts`.
  */
 export interface LlmSettings {
   /** absent → hub.repo.llm.default resolved through the catalog */
   model?: LlmModelSelection
-  /** null/'' → hub default (repo.llm.system_prompts — family/target-resolved entry) */
+  /** LEGACY global override — beats every hub entry while set; the UI no
+   *  longer writes it (nulls it on Save, migrating into `systemPrompts`
+   *  `default` entry). null/'' → hub default. */
   systemPrompt?: string | null
+  /** per-family system-prompt overrides; an entry beats the hub entry and the
+   *  legacy global systemPrompt for its family (specificity rule — a
+   *  'default' entry beats only the hub 'default' fallback, never a
+   *  family-specific hub entry) */
+  systemPrompts?: LlmSystemPromptEntry[]
   /** flash attention: 'on' | 'off' */
   flashAttention?: 'on' | 'off'
   /** K-cache type ('f16' | 'q8_0' | 'q5_1' | 'q4_0' …) */

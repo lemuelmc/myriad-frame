@@ -5,11 +5,13 @@ License: Apache License 2.0 — permissive; allows use, modification, and distri
 (commercial or private) provided the license notice and copyright are preserved.
 -->
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import type {
   CatalogEntry,
   DownloadEntry,
+  HubDiffusionModel,
   LlmSettings,
+  LlmSystemPromptEntry,
   ModelFile,
   ModelType,
   PerformanceSettings,
@@ -20,8 +22,11 @@ import type {
 } from '@shared/types'
 import {
   DOWNLOAD_ABORTED_MESSAGE,
+  SAMPLER_METHODS,
   SCHEDULERS,
-  SAMPLER_METHODS
+  matchDefaultSystemPrompt,
+  matchLlmSystemPrompt,
+  normalizeLlmFamily
 } from '@shared/types'
 import { useAppStore } from '../stores/app'
 import { defaultPerformance, useSettingsStore, type ModelDownloadState } from '../stores/settings'
@@ -1596,22 +1601,177 @@ async function installLlmRuntime(): Promise<void> {
 
 // ---------- Language Inference ----------
 const llmHubDefault = computed(() => appStore.configs?.hub.repo?.llm?.default)
-// The placeholder shows the hub's fallback system prompt: the first
-// `family: 'default'` entry WITHOUT a `for` (the plain enhance target) from
-// the family-aware system_prompts array. The override still wins over every
-// family prompt — no behavioral change here.
-const llmHubSystemPrompt = computed(() => {
-  const entries = appStore.configs?.hub.repo?.llm?.system_prompts ?? []
-  const def = entries.find((e) => e.family === 'default' && e.for === undefined)
-  return def?.role ?? ''
+/** The hub `repo.llm.system_prompts` array (the curated family-aware
+ *  defaults the per-family drafts inherit from when empty). */
+const llmHubSystemPrompts = computed(
+  () => appStore.configs?.hub.repo?.llm?.system_prompts ?? []
+)
+// The placeholder shows the hub's fallback system prompt: the `family:
+// 'default'` entry WITHOUT a `for` (the plain enhance target) from the
+// family-aware system_prompts array. This is now the `default` family draft
+// (see `llmSystemPrompt` below) — used only when no family prompt is present.
+const llmHubSystemPrompt = computed(
+  () => matchDefaultSystemPrompt(llmHubSystemPrompts.value)?.role ?? ''
+)
+
+// ---------- Per-family system-prompt overrides ----------
+// Drafts for `settings.llm.systemPrompts`, seeded once at setup from the
+// saved settings (the dialog is v-if mounted, so setup re-runs on every
+// open). The top "Default system prompt" textarea owns the
+// `{ family: 'default', role }` entry via `llmSystemPrompt` below; the map
+// never holds the `default` key, so the rebuild can never emit it twice.
+interface LlmFamilyDraft {
+  enhance: string
+  lyrics: string
+}
+const llmFamilyDrafts = reactive<Record<string, LlmFamilyDraft>>({})
+/** Entries the UI does not manage (array `family`, `default` + `for`,
+ *  unknown `for` values) — preserved verbatim on every Save. */
+const llmSystemPromptPassthrough: LlmSystemPromptEntry[] = []
+
+/** Canonical hub `model_families` entry for a family name (normalized
+ *  compare) — the re-keying target for hand-edited alternate spellings
+ *  (e.g. `ace_step1_5` → hub `ace_step_1_5`). */
+function canonicalLlmFamily(name: string): HubDiffusionModel | undefined {
+  const want = normalizeLlmFamily(name)
+  return (appStore.configs?.hub.model_families ?? []).find(
+    (f) => normalizeLlmFamily(f.name) === want
+  )
+}
+
+/** Seed the drafts from the saved `systemPrompts` (last entry wins on
+ *  duplicate keys). Empty/non-string `role` entries are dropped. */
+function seedLlmFamilyDrafts(): void {
+  const saved = Array.isArray(settingsStore.settings.llm?.systemPrompts)
+    ? settingsStore.settings.llm!.systemPrompts!
+    : []
+  for (const e of saved) {
+    if (!e || typeof e.role !== 'string' || e.role.trim() === '') continue
+    if (Array.isArray(e.family)) {
+      // Hand-edited multi-family entry — not editable here; keep verbatim.
+      llmSystemPromptPassthrough.push(e)
+      continue
+    }
+    if (typeof e.family !== 'string' || e.family.trim() === '') continue
+    if (normalizeLlmFamily(e.family) === 'default') {
+      // Plain default entry feeds the top textarea (see llmSystemPrompt);
+      // a default entry WITH `for` has no UI surface → passthrough.
+      if (e.for !== undefined) llmSystemPromptPassthrough.push(e)
+      continue
+    }
+    if (e.for !== undefined && e.for !== 'lyric_gen') {
+      llmSystemPromptPassthrough.push(e)
+      continue
+    }
+    const canonical = canonicalLlmFamily(e.family)
+    const key = canonical?.name ?? e.family
+    const draft = (llmFamilyDrafts[key] ??= { enhance: '', lyrics: '' })
+    if (e.for === 'lyric_gen') draft.lyrics = e.role
+    else draft.enhance = e.role
+  }
+}
+seedLlmFamilyDrafts()
+
+/** Lazily create the draft object for a family so `v-model` never binds
+ *  to undefined for a family with no saved override. */
+function llmFamilyDraft(family: string): LlmFamilyDraft {
+  return (llmFamilyDrafts[family] ??= { enhance: '', lyrics: '' })
+}
+const selectedLlmFamily = ref('')
+watch(selectedLlmFamily, (fam) => {
+  if (fam) llmFamilyDraft(fam)
 })
 
+/** Dropdown options: all hub `model_families` in hub order, PLUS any extra
+ *  family keys from the saved drafts that match no `model_families` entry
+ *  (normalized compare, EXCLUDING `default`) — so overrides for families
+ *  removed from a hub update stay visible and editable. */
+const llmFamilyOptions = computed<HubDiffusionModel[]>(() => {
+  const families = appStore.configs?.hub.model_families ?? []
+  const seen = new Set(families.map((f) => normalizeLlmFamily(f.name)))
+  const extras: HubDiffusionModel[] = []
+  for (const key of Object.keys(llmFamilyDrafts)) {
+    const norm = normalizeLlmFamily(key)
+    if (norm === 'default' || seen.has(norm)) continue
+    seen.add(norm)
+    extras.push({ name: key, label: key, type: '' })
+  }
+  return [...families, ...extras]
+})
+
+const llmFamilyOptionCustom = (name: string): boolean => {
+  const d = llmFamilyDrafts[name]
+  return !!d && (d.enhance.trim() !== '' || d.lyrics.trim() !== '')
+}
+
+/** Whether the selected family shows the lyrics textarea — mirrors
+ *  `isMusicMode` in ChatPanel (`type === 'text_to_music'`). */
+const showLlmLyricsPrompt = computed(() => {
+  if (!selectedLlmFamily.value) return false
+  return llmFamilyOptions.value.find((f) => f.name === selectedLlmFamily.value)?.type === 'text_to_music'
+})
+
+/** The EFFECTIVE inherited prompt for an empty family textarea (the
+ *  textarea VALUE is the user side; the transient legacy override window is
+ *  intentionally ignored): hub family entry, else the live default draft
+ *  when set (the resolver's steps 3→4→5), else the hub `default` entry. */
+const llmFamilyHubPrompt = computed(() => {
+  if (!selectedLlmFamily.value) return ''
+  const hubEntries = llmHubSystemPrompts.value
+  return (
+    matchLlmSystemPrompt(hubEntries, selectedLlmFamily.value)?.role ??
+    (llmSystemPrompt.value.trim() ? llmSystemPrompt.value : undefined) ??
+    matchDefaultSystemPrompt(hubEntries)?.role ??
+    'System prompt for this family'
+  )
+})
+const llmFamilyHubLyrics = computed(() => {
+  if (!selectedLlmFamily.value) return ''
+  const hubEntries = llmHubSystemPrompts.value
+  return (
+    matchLlmSystemPrompt(hubEntries, selectedLlmFamily.value, 'lyric_gen')?.role ??
+    (llmSystemPrompt.value.trim() ? llmSystemPrompt.value : undefined) ??
+    matchDefaultSystemPrompt(hubEntries, 'lyric_gen')?.role ??
+    'Lyrics system prompt for this family'
+  )
+})
+
+/** Rebuild the `settings.llm.systemPrompts` array from the drafts: passthrough
+ *  entries verbatim, then one `default` entry from the top textarea, then one
+ *  entry per non-empty enhance/lyrics draft (empty roles are never saved —
+ *  empty = inherit the hub default). */
+function rebuildLlmSystemPrompts(): LlmSystemPromptEntry[] {
+  const entries: LlmSystemPromptEntry[] = [...llmSystemPromptPassthrough]
+  if (llmSystemPrompt.value.trim()) {
+    entries.push({ family: 'default', role: llmSystemPrompt.value })
+  }
+  for (const [family, d] of Object.entries(llmFamilyDrafts)) {
+    if (d.enhance.trim()) entries.push({ family, role: d.enhance })
+    if (d.lyrics.trim()) entries.push({ family, for: 'lyric_gen', role: d.lyrics })
+  }
+  return entries
+}
+
 const LLM_CACHE_TYPES = ['f16', 'bf16', 'q8_0', 'q5_1', 'q4_0'] as const
+
+/** The `default` family draft (the top textarea). Seeded from the saved
+ *  `systemPrompts` `default` entry (no `for`), ELSE the legacy
+ *  `settings.llm.systemPrompt`, ELSE '' — so an untouched legacy override
+ *  still shows and migrates into the `default` entry on the next Save. */
+const llmSystemPrompt = ref(
+  matchDefaultSystemPrompt(
+    Array.isArray(settingsStore.settings.llm?.systemPrompts)
+      ? settingsStore.settings.llm!.systemPrompts!
+      : []
+  )?.role ??
+    (typeof settingsStore.settings.llm?.systemPrompt === 'string'
+      ? settingsStore.settings.llm.systemPrompt
+      : '')
+)
 
 // Editable fields — empty string = inherit the hub default (only non-empty
 // fields are written to settings.llm on Save). The dialog is v-if mounted, so
 // seeding from the saved settings at setup time runs on every open.
-const llmSystemPrompt = ref(settingsStore.settings.llm?.systemPrompt ?? '')
 const llmFlash = ref<string>(settingsStore.settings.llm?.flashAttention ?? '')
 const llmKCache = ref<string>(settingsStore.settings.llm?.kCache ?? '')
 const llmVCache = ref<string>(settingsStore.settings.llm?.vCache ?? '')
@@ -1633,10 +1793,16 @@ function llmNum(s: string): number | undefined {
 }
 
 /** Save the inference overrides: only non-empty fields are written (empty =
- *  inherit the hub default), merged into the FULL settings.llm object. */
+ *  inherit the hub default), merged into the FULL settings.llm object.
+ *  `systemPrompts` is ALWAYS rebuilt from the drafts (empty array ≡ absent
+ *  key, so clearing every override via Save works) and the legacy
+ *  `systemPrompt` is unconditionally nulled — the migration and the
+ *  clearing fix in one move (the value now lives in the rebuilt `default`
+ *  entry). */
 async function saveLlmInference(): Promise<void> {
   const patch: Partial<LlmSettings> = {}
-  if (llmSystemPrompt.value.trim()) patch.systemPrompt = llmSystemPrompt.value
+  patch.systemPrompts = rebuildLlmSystemPrompts()
+  patch.systemPrompt = null
   if (llmFlash.value === 'on' || llmFlash.value === 'off') patch.flashAttention = llmFlash.value
   if (llmKCache.value) patch.kCache = llmKCache.value
   if (llmVCache.value) patch.vCache = llmVCache.value
@@ -1660,11 +1826,26 @@ async function saveLlmInference(): Promise<void> {
   toast('Language inference settings saved', 'ok')
 }
 
-/** Clear the system-prompt override so the hub default applies again. */
+/** Clear the Default system prompt so the hub `default` entry applies again
+ *  — both the legacy field and the `default` entry are gone in one click. */
 async function resetLlmSystemPrompt(): Promise<void> {
   llmSystemPrompt.value = ''
-  await saveLlm({ systemPrompt: null })
+  await saveLlm({ systemPrompt: null, systemPrompts: rebuildLlmSystemPrompts() })
   toast('System prompt reset to the hub default', 'ok')
+}
+
+/** Clear the selected family's drafts and persist immediately (the
+ *  resetLlmSystemPrompt immediate-save pattern). `systemPrompt: null` keeps
+ *  the migration uniform — otherwise an edited-but-unsaved default draft
+ *  written into `systemPrompts` would stay shadowed by the un-nulled legacy
+ *  field (step 2 beats step 4 in the resolver). */
+async function resetLlmFamilyPrompts(): Promise<void> {
+  const fam = selectedLlmFamily.value
+  if (!fam) return
+  llmFamilyDraft(fam).enhance = ''
+  llmFamilyDraft(fam).lyrics = ''
+  await saveLlm({ systemPrompt: null, systemPrompts: rebuildLlmSystemPrompts() })
+  toast(`System prompt for ${fam} reset to the hub default`, 'ok')
 }
 
 onMounted(async () => {
@@ -2719,7 +2900,10 @@ onMounted(async () => {
               ({{ llmHubDefault ? `context ${llmHubDefault.context_size}, temp ${llmHubDefault.temp}` : 'see hub.json' }}).
             </p>
 
-            <label class="muted">System prompt</label>
+            <label class="muted">Default system prompt</label>
+            <p class="muted">
+              Used when no family prompt is present — applies to every family without its own prompt below.
+            </p>
             <textarea
               v-model="llmSystemPrompt"
               rows="7"
@@ -2727,6 +2911,38 @@ onMounted(async () => {
               :placeholder="llmHubSystemPrompt || 'System prompt for the enhancer'"
             ></textarea>
             <button class="dl-btn" @click="resetLlmSystemPrompt()">Reset to default</button>
+
+            <label class="muted">Family system prompts</label>
+            <select v-model="selectedLlmFamily" style="width: 280px" class="llm-family-select">
+              <option value="" disabled>— select a family —</option>
+              <option v-for="f in llmFamilyOptions" :key="f.name" :value="f.name">
+                {{ f.label }}{{ llmFamilyOptionCustom(f.name) ? ' (custom)' : '' }}
+              </option>
+            </select>
+            <template v-if="selectedLlmFamily">
+              <label class="muted">Family system prompt</label>
+              <textarea
+                v-model="llmFamilyDraft(selectedLlmFamily).enhance"
+                rows="7"
+                class="llm-system-prompt"
+                :placeholder="llmFamilyHubPrompt"
+              ></textarea>
+              <template v-if="showLlmLyricsPrompt">
+                <label class="muted">Lyrics system prompt</label>
+                <textarea
+                  v-model="llmFamilyDraft(selectedLlmFamily).lyrics"
+                  rows="7"
+                  class="llm-system-prompt"
+                  :placeholder="llmFamilyHubLyrics"
+                ></textarea>
+              </template>
+              <p class="muted">
+                {{ llmFamilyDraft(selectedLlmFamily).enhance.trim() || llmFamilyDraft(selectedLlmFamily).lyrics.trim()
+                  ? 'Customized — this prompt overrides the hub entry for this family.'
+                  : 'Inherited — the placeholder above shows the effective inherited prompt.' }}
+              </p>
+              <button class="dl-btn" @click="resetLlmFamilyPrompts()">Reset family prompt</button>
+            </template>
 
             <table class="kv">
               <tbody>
@@ -3704,6 +3920,12 @@ onMounted(async () => {
 .llm-system-prompt:focus {
   outline: none;
   border-color: var(--accent, var(--border));
+}
+/* Family system-prompt selector — block-level spacing to match the kv
+   selects; the width itself is set inline at the use site. */
+.llm-family-select {
+  display: block;
+  margin-bottom: 10px;
 }
 .provider-group h5 {
   margin: 10px 0 2px;
