@@ -1,5 +1,5 @@
 {
-  "updatedOn": "2026-11-16 00:00:00",
+  "updatedOn": "2026-12-25 00:00:00",
   "presets": {
     "qwen_image_2_1": [
       {"label": "1:1 Square", "aspect": "1:1", "orientation": "none", "width": 1024, "height": 1024 },
@@ -209,6 +209,15 @@
       {"label": "1:1 Square", "aspect": "1:1", "orientation": "none", "width": 1024, "height": 1024 },
       {"label": "2:3 Portrait", "aspect": "2:3", "orientation": "portrait", "width": 832, "height": 1248 },
       {"label": "3:2 Landscape", "aspect": "3:2", "orientation": "landscape", "width": 1248, "height": 832 },
+      {"label": "9:16 Portrait", "aspect": "9:16", "orientation": "portrait", "width": 768, "height": 1344 },
+      {"label": "16:9 Landscape", "aspect": "16:9", "orientation": "landscape", "width": 1344, "height": 768 }
+    ],
+    "ideogram_4_6_dev": [
+      {"label": "1:1 Square", "aspect": "1:1", "orientation": "none", "width": 1024, "height": 1024 },
+      {"label": "2:3 Portrait", "aspect": "2:3", "orientation": "portrait", "width": 832, "height": 1248 },
+      {"label": "3:2 Landscape", "aspect": "3:2", "orientation": "landscape", "width": 1248, "height": 832 },
+      {"label": "4:3 Landscape", "aspect": "4:3", "orientation": "landscape", "width": 1152, "height": 864 },
+      {"label": "4:3 Portrait", "aspect": "4:3", "orientation": "portrait", "width": 864, "height": 1152 },
       {"label": "9:16 Portrait", "aspect": "9:16", "orientation": "portrait", "width": 768, "height": 1344 },
       {"label": "16:9 Landscape", "aspect": "16:9", "orientation": "landscape", "width": 1344, "height": 768 }
     ],

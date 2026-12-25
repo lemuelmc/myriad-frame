@@ -1,5 +1,5 @@
 {
-  "updatedOn": "2026-11-16 00:00:00",
+  "updatedOn": "2026-12-25 00:00:00",
   "inference_types": {
     "image": {"text_input": true, "accepts": ["*.jpg, *.jpeg, *.png"]},
     "video": {"text_input": true, "accepts": ["*.jpg, *.jpeg, *.png"]},
@@ -59,7 +59,8 @@
     { "name": "pixart_sigma", "label": "PixArt Sigma", "type": "text_to_image", "description": "PixArt-Sigma DiT-based text-to-image model" },
     { "name": "ace_step_1_5", "label": "ACE-Step 1.5", "type": "text_to_music", "description": "ACE-Step 1.5 music generation model" },
     { "name": "ace_music", "label": "ACE Music V1 Flash", "type": "text_to_music", "description": "ACE Music V1 Flash self-contained music generation model" },
-    { "name": "yue2", "label": "Yue2-3B", "type": "text_to_music", "description": "YuE2-3B lyrics + style music generation model" }
+    { "name": "yue2", "label": "Yue2-3B", "type": "text_to_music", "description": "YuE2-3B lyrics + style music generation model" },
+    { "name": "ideogram_4_6_dev", "label": "Ideogram 4.6 Dev", "type": "text_to_image", "description": "Ideogram 4.6 Dev text-to-image and reference-based editing" }
   ],
   "llm_models": [
     { "name": "gemma_3_1b_it", "label": "Gemma 3 1B IT" },
@@ -139,11 +140,13 @@
     {"name": "pixart_alpha", "label": "PixArt-alpha"},
     {"name": "audio_cpp", "label": "audio-cpp"},
     {"name": "ace_music", "label": "ACE-MUSIC"},
-    {"name": "serveurperso", "label": "Serveurperso"}
+    {"name": "serveurperso", "label": "Serveurperso"},
+    {"name": "ideogram_ai", "label": "Ideogram AI"}
   ],
   "repo": {
     "gated": [
-      {"url": "https://huggingface.co/elix3r/*", "type": ["token:tos"]}
+      {"url": "https://huggingface.co/elix3r/*", "type": ["token:tos"]},
+      {"url": "https://huggingface.co/ideogram-ai/*", "type": ["token:tos"]}
     ],
     "embedding": {
       "qwen3_embedding_0_6b": {
@@ -289,6 +292,12 @@
       "ace_step_1_5": {
         "provider": "ace_music",
         "url": "https://huggingface.co/ACE-Music/Ace-Step1.5",
+        "default": "/vae/diffusion_pytorch_model.safetensors",
+        "path": "/vae"
+      },
+      "ideogram_4_6_dev": {
+        "provider": "ideogram_ai",
+        "url": "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev",
         "default": "/vae/diffusion_pytorch_model.safetensors",
         "path": "/vae"
       }
@@ -2000,6 +2009,36 @@
             {"url": "https://huggingface.co/audio-cpp/Yue2-3B-GGUF/resolve/main/sidecars/yue2-qwen.tiktoken", "dirname": "sidecars", "download": true},
             {"url": "https://huggingface.co/audio-cpp/Yue2-3B-GGUF/resolve/main/sidecars/yue2-vae-config.json", "dirname": "sidecars", "download": true}
           ]
+        }
+      },
+      {
+        "provider": "leejet",
+        "name": "leejet_ideogram_4_6_dev_gguf",
+        "label": "leejet/Ideogram-4.6-dev-GGUF",
+        "description": "Ideogram 4.6 Dev GGUF quantization",
+        "inference_type": "text_to_image",
+        "quant_type": "gguf",
+        "family": "ideogram_4_6_dev",
+        "url": "https://huggingface.co/leejet/Ideogram-4.6-dev-GGUF",
+        "path": "/",
+        "requires": {
+          "vae": {"from": "flux_2"},
+          "encoder": {"from": "qwen3_vl_8b_instruct"}
+        }
+      },
+      {
+        "provider": "abiray",
+        "name": "abiray_ideogram_4_6_dev_gguf",
+        "label": "Abiray/Ideogram-4.6-dev-GGUF",
+        "description": "Ideogram 4.6 Dev GGUF quantization",
+        "inference_type": "text_to_image",
+        "quant_type": "gguf",
+        "family": "ideogram_4_6_dev",
+        "url": "https://huggingface.co/Abiray/Ideogram-4.6-dev-GGUF",
+        "path": "/",
+        "requires": {
+          "vae": {"from": "flux_2"},
+          "encoder": {"from": "qwen3_vl_8b_instruct"}
         }
       }
     ]
